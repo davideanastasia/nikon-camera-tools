@@ -1,0 +1,7 @@
+model = "D90"
+firmware = "unknown"
+usb_pids = []
+
+[addresses]
+
+[features]

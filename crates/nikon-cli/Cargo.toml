@@ -1,0 +1,18 @@
+[package]
+name = "nikon-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+nikon-app.workspace = true
+nikon-models.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing-subscriber.workspace = true
+
+[[bin]]
+name = "nikon-cli"
+path = "src/main.rs"

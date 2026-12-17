@@ -1,0 +1,13 @@
+model = "D800"
+firmware = "1.11"
+usb_pids = [0x042A]
+
+[addresses]
+
+[features]
+
+[af_fine_tune]
+min = -20
+max = 20
+menu_path = "SETUP/AF fine-tune/Saved value"
+user_assisted = true

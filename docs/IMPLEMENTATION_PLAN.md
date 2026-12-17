@@ -1,0 +1,98 @@
+# Implementation plan
+
+This is the executable companion to [PROJECT_PLAN.md](PROJECT_PLAN.md). Tasks are ordered; each has concrete file targets, verification and an exit criterion.
+
+## Decisions locked
+
+- `PROJECT_PLAN.md` lives here; this document is task-level only.
+- `docs/` now contains architecture, protocol, profile-format, safety, research and decisions references. Per-model docs stay as placeholders until profiles are derived.
+- First coding target: the Python capture decoder, run exclusively with `uv`.
+- Available assets: D90 firmware binary, D800/D90 service manuals. No Windows USB-capture VM, no AF test target yet.
+
+## T0 — Documentation setup
+
+Create the files listed in `docs/README.md`, move the old plan into `docs/`, verify links. No code changes.
+
+## T1 — Python capture decoder (first coding task)
+
+Under `tools/` (uv project):
+
+1. Add `pytest` and `pyyaml` to `tools/pyproject.toml`; keep `tools/uv.lock` committed.
+2. `tools/capture_decode.py`:
+   - Accept `--capture <pcapng|USBPcap>` or `--fixture <json>`.
+   - Convert captures to JSON with `tshark -T json`; extract USB bulk transfers on endpoints `0x81` (IN) and `0x01` (OUT). Tolerantly locate endpoint/data fields in nested tshark layers.
+   - Reconstruct PTP containers: 32-byte header `length u32, kind u16, opcode u16, transaction_id u32, params [u32;5]`, then data up to `length`. Accumulate partial transfers per endpoint.
+   - Emit JSONL records: `seq`, `ts`, `direction`, `endpoint`, `kind`, `opcode`, `opcode_name`, `txid`, `params`, `data_hex`, `data_len`, and `request_seq` for correlated data/responses (matched by transaction ID).
+3. `tools/opcodes.yaml`: known opcodes with names and parameter layouts, including vendor operations.
+4. `tools/session_trace.py`: print an ordered human-readable transaction timeline from the JSONL.
+5. `tools/tests/test_capture_decode.py`: synthetic transfer fixtures (no hardware) covering `ENTER_SERVICE → READ_MEM_DIRECT → response`, partial transfers and malformed containers.
+
+**Exit:** `uv run --frozen --directory tools pytest` passes; decoder emits correct JSONL for the synthetic capture.
+
+## T2 — Discovery scripts
+
+- `tools/dump_diff.py`: annotated byte diff of two dumps.
+- `tools/firmware_scan.py --firmware <path>`: scan D800 first, then D90; emit candidate base pointers/handler signatures as a profile stub.
+- `tools/checksum_probe.py`: correlate block bytes across dumps to find checksum fields.
+
+**Exit:** scanning `D800_0111.bin` yields a candidate address report.
+
+## T3 — Rust core/transport hardening
+
+Variable parameter-count handling in `PtpContainer::new`, response-code mapping, multi-read bulk data phase, expanded fake-transport tests.
+
+**Exit:** `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
+
+## T4 — Profile registry and genericity
+
+Validate TOML on load; select profile by USB PID + `FE01/FE02`; derive the D90 profile from its firmware and service manual; extend the genericity check for new constants.
+
+**Exit:** both profiles load; no model token appears in `*.rs`.
+
+## T5 — CLI/GUI info parity
+
+Implement `Info` through `nikon-app` for both frontends; add the command-enumeration parity test.
+
+**Exit:** `nikon-cli info` and the GUI Refresh button list identical devices/profiles.
+
+## T6 — Read-only validation
+
+Wire `identify`, `enter_service`, `read_mem_direct`, `read_mem_block` with profile addresses; `dump --all` into `backups/<model>_<serial>/<date>/`.
+
+**Exit:** identical dumps on repeated reads on both bodies.
+
+## T7 — Calibration data model
+
+`binrw` structs generated from profile block schemas; checksum verification; parse/serialize round-trip tests.
+
+**Exit:** dump → parse → serialize → byte-identical.
+
+## T8 — Writes, safety-first
+
+`unsafe-writes` feature; model/firmware check; automatic backup; dry-run default; address whitelist; post-write read-back and rollback.
+
+**Exit:** verified single-field write to the donor body.
+
+## T9 — Service features
+
+Counters, AF shift, error log (after decoding from firmware + manuals), serials, factory reset/region last. Each feature ships in CLI and GUI together.
+
+**Exit:** feature matrix matches Phase 7 of the project plan.
+
+## T10 — CI, tests, release
+
+Headless iced tests, recorded-capture replay transport, cross-platform CI, license and release packaging.
+
+**Exit:** Definition of Done in the project plan is met.
+
+## T11 — AF Fine-Tune calibration (post-MVP)
+
+Python sharpness/ROI/curve-fit prototype on a fixed image corpus, then a Rust implementation using profile-driven `user_assisted_af`, range and menu path; Accept/Reject and per-lens result storage. Requires a target, tripod and lighting.
+
+**Exit:** stable ±1 repeated-run result on both bodies.
+
+## Open items
+
+- Firmware and service manuals stay outside git (assumed; confirm if different).
+- AF target/lighting and a USB-capture VM are prerequisites for T11 and any traffic sniffing; error-log discovery deliberately uses firmware analysis instead.
+- License remains dual MIT OR Apache-2.0 unless changed.

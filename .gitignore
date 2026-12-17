@@ -1,0 +1,10 @@
+/target/
+**/target/
+session.json
+*.bin
+/*.pdf
+/backups/
+/captures/
+.DS_Store
+.venv/
+__pycache__/

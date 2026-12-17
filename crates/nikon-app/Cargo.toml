@@ -1,0 +1,15 @@
+[package]
+name = "nikon-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+nikon-models.workspace = true
+nikon-ptp-usb.workspace = true
+nikon-ptp-core.workspace = true
+serde.workspace = true
+strum.workspace = true
+thiserror.workspace = true

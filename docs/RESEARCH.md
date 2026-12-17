@@ -1,0 +1,41 @@
+# Research sources and verification status
+
+## Firmware
+
+- `D800_0111.bin` (local, gitignored). SHA-256 `fc1273aafd9787a665f662224e4b1aa1e0ff12a5af7befb1e3ec5cd112f6f0ab`, verified against `iampaulc/nikon-d800-firmware-tools` README. That repository contains a Ghidra 12.2 C decompilation (28,914 functions) and decrypt/repack tooling, but **no license file** — research reference only.
+- D90 firmware binary is available locally (gitignored); used to derive the second profile.
+- Local service manuals (kept outside git, cited by filename only): `8e6b3766fe75170d-nikon-d800-parts-list.pdf` (D800 parts list) and `nikon_d90_sm.pdf` (D90 service manual).
+- `simeonpilgrim/nikon-firmware-tools`: C# `NikonDump`, `NikonFlags`, `CameraModels`, IDA plugins, firmware decode tools, Wireshark patches, emulator. No license file — research reference only.
+- Nikon firmware download centre: official firmware files and update instructions.
+
+## Protocol
+
+- `gphoto`/`libgphoto2`: PTP/MTP documentation, D800 support for capture/liveview/config (no service operations). Library LGPL, CLI GPL.
+- `nickel110/libptp2`: GPL-3.0 basic PTP operations.
+- `Ekrynox/Nikon-Ekrynox-SDK`: MIT, C++/C#, Windows WPD remote control, no service functions.
+- `Tauber01/ZENCHE`: MIT, cross-platform camera control and transfer, no service functions.
+- `mmattes/ptpip`: Apache-2.0, Python PTP/IP transport.
+- Nikon Hacker wiki: firmware internals, address maps, service-software experiments (D7000 AF shift, flash ROM dumps).
+- USB descriptors and endpoint layout were cross-checked against public `lsusb` captures of a D800 in PTP mode.
+
+## Commercial tools
+
+- Tornado NKN: closed-source Nikon service tool, $40/5 days or $150/30 days, Windows only, online activation, telemetry. EULA: licensed not sold, non-transferable, max two instances, no commercial use without a separate agreement, **no reverse engineering**, Russian law. We must not derive anything from this product; it was never available locally.
+- Tornado SCF: free read-only counter viewer; proprietary.
+- Reikan FoCal: consumer AF calibration, Pro £69.95/$99.95, proprietary. Public documentation describes the four-step workflow (connect, target setup, calibrate at multiple fine-tune values, result with accept/reject) and User Assisted Mode for Nikon bodies, which cannot set AF Fine-Tune over USB.
+
+## Nikon service terms
+
+- Nikon factory maintenance packages are sold as services, not software licences (Nikon USA Basic $56.99 / Standard $79.99 / Premium $96.99; Nikon Canada from $39 / $129).
+- Nikon Self Service Repair provides service manuals and parts for selected products only, with explicit warranty and liability warnings.
+
+## Verification status
+
+| Claim | Status |
+|---|---|
+| USB VID/PID, class 6/protocol 1, bulk endpoints | Verified from public captures |
+| Opcode numbers and ENTER_SERVICE behaviour | Verified from open-source implementation |
+| D800 decompilation matches local firmware | Verified by SHA-256 |
+| Exact vendor-opcode transport path | Hypothesis; pending capture/decoder |
+| Per-model memory maps, error-log layout, calibration schemas | To be derived from firmware + service manuals |
+| D90 capabilities and profile values | To be derived from local firmware + manual |

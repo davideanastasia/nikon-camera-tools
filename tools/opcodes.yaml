@@ -1,0 +1,62 @@
+version: 1
+kinds:
+  "0x0001": command
+  "0x0002": data
+  "0x0003": response
+  "0x0004": event
+response_codes:
+  "0x2001": OK
+  "0x2002": GeneralError
+  "0x2003": SessionNotOpen
+  "0x2004": InvalidTransactionID
+  "0x2005": OperationNotSupported
+  "0x2006": ParameterNotSupported
+  "0x2007": InvalidParameter
+  "0x2008": AccessDenied
+  "0x2009": ObjectNotSupported
+operations:
+  "0x0001":
+    name: GetDeviceInfo
+    params: []
+  "0x0002":
+    name: OpenSession
+    params: [session_id]
+  "0x0003":
+    name: CloseSession
+    params: []
+  "0x0015":
+    name: GetDevicePropDesc
+    params: [property_code]
+  "0x0016":
+    name: GetDevicePropValue
+    params: [property_code]
+  "0x0017":
+    name: SetDevicePropValue
+    params: [property_code]
+  "0x001d":
+    name: InitiateCapture
+    params: [storage_id, object_format]
+  "0x1001":
+    name: GET_DEVICE_INFO_MTP
+    params: []
+  "0xfc01":
+    name: ENTER_SERVICE
+    params: []
+  "0xfe01":
+    name: GET_FIRMWARE_VERSION
+    params: []
+  "0xfe02":
+    name: GET_MODEL
+    params: []
+  "0xfe31":
+    name: READ_MEM_BLOCK
+    params: [base, offset, length]
+  "0xfd31":
+    name: WRITE_MEM_BLOCK
+    params: [base, offset]
+  "0xfe34":
+    name: READ_MEM_DIRECT
+    params: [address, length]
+  "0xfd34":
+    name: WRITE_MEM_DIRECT
+    params: [address]
