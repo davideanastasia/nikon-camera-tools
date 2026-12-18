@@ -1,6 +1,6 @@
 model = "D90"
-firmware = "unknown"
-usb_pids = []
+firmware = "1.01"
+usb_pids = [0x0421]
 
 [addresses]
 

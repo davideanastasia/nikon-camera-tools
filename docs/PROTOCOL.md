@@ -2,7 +2,7 @@
 
 ## Transport
 
-The D800 (and similar Nikon bodies in PTP mode) enumerates with USB vendor ID `0x04B0`, interface class 6 (Imaging), subclass 1 (Still Image Capture), protocol 1 (PTP/PIMA 15740). Known endpoints: bulk IN `0x81`, bulk OUT `0x01`, interrupt IN `0x82`. Product IDs are per-model profile data.
+Nikon bodies in PTP mode enumerate with USB vendor ID `0x04B0`, interface class 6 (Imaging), subclass 1 (Still Image Capture), protocol 1 (PTP/PIMA 15740). Known endpoints: bulk IN `0x81`, bulk OUT `0x01`, interrupt IN `0x82`. Product IDs are per-model profile data: D800 `0x042A`, D90 `0x0421` (verified from public camera tables).
 
 **Open question:** whether Nikon vendor operations travel as PTP operation containers over the bulk pipe (current hypothesis, because the interface is class 6/protocol 1) or as MTP-style control-endpoint vendor requests. The Python capture decoder exists to settle this from captures; no write path is enabled until it is resolved.
 

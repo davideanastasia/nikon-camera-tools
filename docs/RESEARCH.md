@@ -3,7 +3,9 @@
 ## Firmware
 
 - `D800_0111.bin` (local, gitignored). SHA-256 `fc1273aafd9787a665f662224e4b1aa1e0ff12a5af7befb1e3ec5cd112f6f0ab`, verified against `iampaulc/nikon-d800-firmware-tools` README. That repository contains a Ghidra 12.2 C decompilation (28,914 functions) and decrypt/repack tooling, but **no license file** — research reference only.
-- D90 firmware binary is available locally (gitignored); used to derive the second profile.
+- D90 firmware: `D90_0101.bin` (local, gitignored), 7,864,322 bytes, SHA-256 `623906f285c656a7c6e4f3cecd26bc5e2b6da38ba07f0cc76a235f7e524814af`. Header string `D90  Firmware A Copyright Nikon Corp.`; version string `PVer.1.01a D90  2014/07/18 This version is not tested` at file offset `0x20ac49`. Findings in [models/d90_1.01.md](models/d90_1.01.md).
+- D90 USB PID `0x0421` in PTP mode, from libgphoto2's `camlibs/ptp2/library.c` camera table (VID `0x04B0`).
+- D90 does **not** offer user-facing AF Fine-Tune (Nikon's AF Fine-Tune list excludes it, and its firmware menu strings contain no AF Fine-Tune entry). This is a camera limitation, not missing research data. Service-level **AF Shift** is a separate feature and may still exist on the D90; undecoded so far.
 - Local service manuals (kept outside git, cited by filename only): `8e6b3766fe75170d-nikon-d800-parts-list.pdf` (D800 parts list) and `nikon_d90_sm.pdf` (D90 service manual).
 - `simeonpilgrim/nikon-firmware-tools`: C# `NikonDump`, `NikonFlags`, `CameraModels`, IDA plugins, firmware decode tools, Wireshark patches, emulator. No license file — research reference only.
 - Nikon firmware download centre: official firmware files and update instructions.
