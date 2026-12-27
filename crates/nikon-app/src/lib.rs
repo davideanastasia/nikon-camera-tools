@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::Subcommand;
 use strum::IntoEnumIterator;
 
-use nikon_models::{ModelProfile, ProfileRegistry};
+use nikon_models::{ModelProfile, ProfileMatch, ProfileRegistry};
 use nikon_ptp_core::PtpError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand, strum::EnumIter)]
@@ -76,6 +76,17 @@ impl App {
         self.registry.profiles()
     }
 
+    pub fn select_profile(
+        &self,
+        pid: u16,
+        model: Option<&str>,
+        firmware: Option<&str>,
+    ) -> Result<ProfileMatch<'_>, AppError> {
+        self.registry
+            .find_by_pid_and_identity(pid, model, firmware)
+            .ok_or(AppError::NoProfile)
+    }
+
     pub fn info(&self) -> Result<Vec<String>, AppError> {
         let mut lines = Vec::new();
         for device in nikon_ptp_usb::list_devices()? {
@@ -83,6 +94,24 @@ impl App {
                 "bus {} device {} pid 0x{:04X}",
                 device.bus, device.address, device.product_id
             ));
+            match self.select_profile(device.product_id, None, None) {
+                Ok(matched) => {
+                    lines.push(format!(
+                        "  profile {} firmware {} match {:?} writes_allowed={}",
+                        matched.profile.model,
+                        matched.profile.firmware,
+                        matched.confidence,
+                        matched.allows_writes()
+                    ));
+                    for warning in &matched.warnings {
+                        lines.push(format!("  warning: {warning}"));
+                    }
+                }
+                Err(AppError::NoProfile) => {
+                    lines.push("  warning: no profile matches this product ID".to_owned());
+                }
+                Err(error) => return Err(error),
+            }
         }
         for profile in self.registry.profiles() {
             lines.push(format!(

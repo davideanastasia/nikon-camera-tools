@@ -2,7 +2,7 @@ from pathlib import Path
 import re
 import sys
 
-FORBIDDEN = ("D800", "D800E", "D90", "d800", "d90", "0x042A", "1.11")
+FORBIDDEN = ("D800", "D800E", "D90", "d800", "d90", "0x042A", "0x0421", "1.11", "1.01")
 ALLOWED_DIRS = ("target", ".git")
 roots = [Path(p) for p in sys.argv[1:]] or [Path(".")]
 violations = []

@@ -53,6 +53,8 @@ Validate TOML on load; select profile by USB PID + `FE01/FE02`; derive the D90 p
 
 **Exit:** both profiles load; no model token appears in `*.rs`.
 
+**Status:** mostly done. TOML loads now validate profiles (non-empty model/firmware, duplicate-PID and AF-range checks, unknown fields rejected). `find_by_pid_and_identity()` normalizes reported identity (`NIKON `/`Ver.` prefixes, case, NUL padding) and returns `Exact` only when PID + model + firmware all agree; PID-only matches carry warnings and `allows_writes() == false` (warn for reads now, hard-fail before writes at T8). `nikon-app::info()` annotates detected devices with their match confidence. The genericity check now also covers the second body's PID/firmware constants. The D90 service manual was extracted (219 pp.): Nikon shipped a Windows adjustment program with EEPROM1/2/3 backup and AF accuracy adjustment — see `docs/models/d90_1.01.md`. **Remaining:** capture live `FE01/FE02` responses from both bodies (read-only, needs USB connection) to confirm real identity-string formats, and derive D90 addresses (dispatcher still unlocated).
+
 ## T5 — CLI/GUI info parity
 
 Implement `Info` through `nikon-app` for both frontends; add the command-enumeration parity test.

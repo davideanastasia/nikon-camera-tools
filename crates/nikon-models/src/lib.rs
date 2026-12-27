@@ -3,6 +3,7 @@ use std::{collections::HashMap, fs, path::Path};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AfFineTuneProfile {
     pub min: i16,
     pub max: i16,
@@ -11,6 +12,7 @@ pub struct AfFineTuneProfile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelProfile {
     pub model: String,
     pub firmware: String,
@@ -24,12 +26,94 @@ pub struct ModelProfile {
     pub af_fine_tune: Option<AfFineTuneProfile>,
 }
 
+impl ModelProfile {
+    pub fn validate(&self) -> Result<(), ProfileError> {
+        if self.model.trim().is_empty() {
+            return Err(ProfileError::Invalid("model must not be empty".to_owned()));
+        }
+        if self.firmware.trim().is_empty() {
+            return Err(ProfileError::Invalid(
+                "firmware must not be empty".to_owned(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for pid in &self.usb_pids {
+            if !seen.insert(*pid) {
+                return Err(ProfileError::Invalid(format!(
+                    "duplicate USB product ID 0x{pid:04X}"
+                )));
+            }
+        }
+        if let Some(af) = &self.af_fine_tune {
+            if af.min > af.max {
+                return Err(ProfileError::Invalid(format!(
+                    "af_fine_tune min {} is greater than max {}",
+                    af.min, af.max
+                )));
+            }
+            if af.menu_path.trim().is_empty() {
+                return Err(ProfileError::Invalid(
+                    "af_fine_tune menu_path must not be empty".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
     #[error("cannot read profile directory: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid profile: {0}")]
     Parse(#[from] toml::de::Error),
+    #[error("invalid profile: {0}")]
+    Invalid(String),
+}
+
+/// Normalizes a camera-reported identity string for comparison: trims NUL
+/// padding and whitespace, lowercases, and strips common prefixes
+/// (`NIKON `, `Ver.`, `Version `, a leading `v` before a digit).
+pub fn normalize_identity(value: &str) -> String {
+    let mut text = value.trim_end_matches('\0').trim().to_lowercase();
+    if let Some(rest) = text.strip_prefix("nikon ") {
+        text = rest.trim().to_owned();
+    }
+    for prefix in ["version ", "ver.", "ver "] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.trim().to_owned();
+            break;
+        }
+    }
+    if let Some(rest) = text.strip_prefix('v')
+        && rest.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+    {
+        text = rest.to_owned();
+    }
+    text.trim().to_owned()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchConfidence {
+    /// USB PID and reported model/firmware both agree with the profile.
+    Exact,
+    /// Only the USB PID matched; identity was missing or disagreed.
+    PidOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileMatch<'a> {
+    pub profile: &'a ModelProfile,
+    pub confidence: MatchConfidence,
+    pub warnings: Vec<String>,
+}
+
+impl ProfileMatch<'_> {
+    /// Writes require an exact PID + identity match (enforced from T8 on;
+    /// PID-only matches may be used for read-only discovery with warnings).
+    pub fn allows_writes(&self) -> bool {
+        self.confidence == MatchConfidence::Exact
+    }
 }
 
 #[derive(Debug, Default)]
@@ -47,7 +131,22 @@ impl ProfileRegistry {
                 continue;
             }
             let contents = fs::read_to_string(&path)?;
-            profiles.push(toml::from_str::<ModelProfile>(&contents)?);
+            let profile: ModelProfile = toml::from_str(&contents)
+                .map_err(|error| ProfileError::Invalid(format!("{}: {error}", path.display())))?;
+            profile.validate().map_err(|error| match error {
+                ProfileError::Invalid(message) => {
+                    ProfileError::Invalid(format!("{}: {message}", path.display()))
+                }
+                other => other,
+            })?;
+            profiles.push(profile);
+        }
+        Ok(Self { profiles })
+    }
+
+    pub fn from_profiles(profiles: Vec<ModelProfile>) -> Result<Self, ProfileError> {
+        for profile in &profiles {
+            profile.validate()?;
         }
         Ok(Self { profiles })
     }
@@ -63,9 +162,83 @@ impl ProfileRegistry {
     }
 
     pub fn find_by_model(&self, model: &str) -> Option<&ModelProfile> {
+        let wanted = normalize_identity(model);
         self.profiles
             .iter()
-            .find(|profile| profile.model.eq_ignore_ascii_case(model))
+            .find(|profile| normalize_identity(&profile.model) == wanted)
+    }
+
+    /// Select a profile by USB product ID plus the model/firmware strings the
+    /// camera reports (`FE01`/`FE02`). A PID match with missing or disagreeing
+    /// identity yields `PidOnly` with warnings instead of failing, so read-only
+    /// discovery still works; `allows_writes()` stays false for such matches.
+    pub fn find_by_pid_and_identity<'a>(
+        &'a self,
+        pid: u16,
+        model: Option<&str>,
+        firmware: Option<&str>,
+    ) -> Option<ProfileMatch<'a>> {
+        let candidates: Vec<&ModelProfile> = self
+            .profiles
+            .iter()
+            .filter(|profile| profile.usb_pids.contains(&pid))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let evaluate = |profile: &'a ModelProfile| -> ProfileMatch<'a> {
+            let mut warnings = Vec::new();
+            let mut exact = true;
+            match model {
+                Some(reported)
+                    if normalize_identity(reported) == normalize_identity(&profile.model) => {}
+                Some(reported) => {
+                    exact = false;
+                    warnings.push(format!(
+                        "reported model {reported:?} does not match profile model {:?}",
+                        profile.model
+                    ));
+                }
+                None => {
+                    exact = false;
+                    warnings.push("no model identity reported; matched by USB PID only".to_owned());
+                }
+            }
+            match firmware {
+                Some(reported)
+                    if normalize_identity(reported) == normalize_identity(&profile.firmware) => {}
+                Some(reported) => {
+                    exact = false;
+                    warnings.push(format!(
+                        "reported firmware {reported:?} does not match profile firmware {:?}",
+                        profile.firmware
+                    ));
+                }
+                None => {
+                    exact = false;
+                    warnings
+                        .push("no firmware identity reported; matched by USB PID only".to_owned());
+                }
+            }
+            ProfileMatch {
+                profile,
+                confidence: if exact {
+                    MatchConfidence::Exact
+                } else {
+                    MatchConfidence::PidOnly
+                },
+                warnings,
+            }
+        };
+
+        for candidate in &candidates {
+            let matched = evaluate(candidate);
+            if matched.confidence == MatchConfidence::Exact {
+                return Some(matched);
+            }
+        }
+        Some(evaluate(candidates[0]))
     }
 }
 
@@ -73,21 +246,98 @@ impl ProfileRegistry {
 mod tests {
     use super::*;
 
-    #[test]
-    fn profile_lookup_is_data_driven() {
-        let profile = ModelProfile {
+    fn test_profile() -> ModelProfile {
+        ModelProfile {
             model: "test".to_owned(),
             firmware: "0.00".to_owned(),
             usb_pids: vec![0x1234],
             addresses: HashMap::new(),
             features: HashMap::from([("user_assisted_af".to_owned(), true)]),
             af_fine_tune: None,
-        };
+        }
+    }
+
+    #[test]
+    fn profile_lookup_is_data_driven() {
         let registry = ProfileRegistry {
-            profiles: vec![profile],
+            profiles: vec![test_profile()],
         };
         assert_eq!(registry.find_by_pid(0x1234).unwrap().model, "test");
         assert_eq!(registry.find_by_pid(0x9999), None);
         assert!(registry.find_by_model("TEST").unwrap().features["user_assisted_af"]);
+    }
+
+    #[test]
+    fn validation_rejects_bad_profiles() {
+        let mut empty_model = test_profile();
+        empty_model.model = "  ".to_owned();
+        assert!(empty_model.validate().is_err());
+
+        let mut duplicate_pid = test_profile();
+        duplicate_pid.usb_pids.push(0x1234);
+        assert!(duplicate_pid.validate().is_err());
+
+        let mut bad_range = test_profile();
+        bad_range.af_fine_tune = Some(AfFineTuneProfile {
+            min: 20,
+            max: -20,
+            menu_path: "SETUP".to_owned(),
+            user_assisted: true,
+        });
+        assert!(bad_range.validate().is_err());
+        assert!(test_profile().validate().is_ok());
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let parsed: Result<ModelProfile, _> =
+            toml::from_str("model = \"x\"\nfirmware = \"1\"\nbogus = true\n");
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn exact_match_allows_writes() {
+        let registry = ProfileRegistry {
+            profiles: vec![test_profile()],
+        };
+        let matched = registry
+            .find_by_pid_and_identity(0x1234, Some("NIKON TEST"), Some("Ver.0.00"))
+            .unwrap();
+        assert_eq!(matched.confidence, MatchConfidence::Exact);
+        assert!(matched.allows_writes());
+        assert!(matched.warnings.is_empty());
+    }
+
+    #[test]
+    fn pid_only_match_warns_and_blocks_writes() {
+        let registry = ProfileRegistry {
+            profiles: vec![test_profile()],
+        };
+        let mismatched = registry
+            .find_by_pid_and_identity(0x1234, Some("test"), Some("9.99"))
+            .unwrap();
+        assert_eq!(mismatched.confidence, MatchConfidence::PidOnly);
+        assert!(!mismatched.allows_writes());
+        assert_eq!(mismatched.warnings.len(), 1);
+
+        let unidentified = registry
+            .find_by_pid_and_identity(0x1234, None, None)
+            .unwrap();
+        assert_eq!(unidentified.confidence, MatchConfidence::PidOnly);
+        assert_eq!(unidentified.warnings.len(), 2);
+
+        assert!(
+            registry
+                .find_by_pid_and_identity(0x9999, Some("test"), Some("0.00"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn identity_normalization() {
+        assert_eq!(normalize_identity("NIKON TEST\0"), "test");
+        assert_eq!(normalize_identity("Ver.2.01a"), "2.01a");
+        assert_eq!(normalize_identity("v3.11"), "3.11");
+        assert_eq!(normalize_identity("  Version 2.0 "), "2.0");
     }
 }
