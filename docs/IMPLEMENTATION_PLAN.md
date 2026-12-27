@@ -37,6 +37,8 @@ Under `tools/` (uv project):
 
 **Exit:** scanning `D800_0111.bin` yields a candidate address report.
 
+**Status:** `firmware_scan.py` has been run on both bodies. The D800 container is XOR-encrypted, so scanning was done on the decrypted modules (`a630m011100.bin`, `b630111b.bin`); see `docs/models/d800_1.11.md`. `dump_diff.py` and `checksum_probe.py` are implemented with tests. Remaining: locate the PTP dispatcher/`ENTER_SERVICE` handler to confirm addresses before populating `[addresses]`.
+
 ## T3 — Rust core/transport hardening
 
 Variable parameter-count handling in `PtpContainer::new`, response-code mapping, multi-read bulk data phase, expanded fake-transport tests.
