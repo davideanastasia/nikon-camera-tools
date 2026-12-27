@@ -4,10 +4,21 @@ use binrw::{BinRead, BinWrite};
 
 pub const VENDOR_ID_NIKON: u16 = 0x04B0;
 pub const CONTAINER_HEADER_SIZE: usize = 32;
+pub const MAX_PARAMETERS: usize = 5;
 
+pub const KIND_COMMAND: u16 = 0x0001;
+pub const KIND_DATA: u16 = 0x0002;
+pub const KIND_RESPONSE: u16 = 0x0003;
+pub const KIND_EVENT: u16 = 0x0004;
+
+pub const OP_GET_DEVICE_INFO: u16 = 0x0001;
 pub const OP_GET_DEVICE_INFO_MTP: u16 = 0x1001;
 pub const OP_OPEN_SESSION: u16 = 0x0002;
 pub const OP_CLOSE_SESSION: u16 = 0x0003;
+pub const OP_GET_DEVICE_PROP_DESC: u16 = 0x0015;
+pub const OP_GET_DEVICE_PROP_VALUE: u16 = 0x0016;
+pub const OP_SET_DEVICE_PROP_VALUE: u16 = 0x0017;
+pub const OP_INITIATE_CAPTURE: u16 = 0x001D;
 pub const OP_ENTER_SERVICE: u16 = 0xFC01;
 pub const OP_GET_FIRMWARE_VERSION: u16 = 0xFE01;
 pub const OP_GET_MODEL: u16 = 0xFE02;
@@ -17,6 +28,85 @@ pub const OP_READ_MEM_DIRECT: u16 = 0xFE34;
 pub const OP_WRITE_MEM_DIRECT: u16 = 0xFD34;
 
 pub const RESPONSE_OK: u16 = 0x2001;
+pub const RESPONSE_GENERAL_ERROR: u16 = 0x2002;
+pub const RESPONSE_SESSION_NOT_OPEN: u16 = 0x2003;
+pub const RESPONSE_INVALID_TRANSACTION_ID: u16 = 0x2004;
+pub const RESPONSE_OPERATION_NOT_SUPPORTED: u16 = 0x2005;
+pub const RESPONSE_PARAMETER_NOT_SUPPORTED: u16 = 0x2006;
+pub const RESPONSE_INVALID_PARAMETER: u16 = 0x2007;
+pub const RESPONSE_ACCESS_DENIED: u16 = 0x2008;
+pub const RESPONSE_OBJECT_NOT_SUPPORTED: u16 = 0x2009;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResponseCode {
+    Ok,
+    GeneralError,
+    SessionNotOpen,
+    InvalidTransactionId,
+    OperationNotSupported,
+    ParameterNotSupported,
+    InvalidParameter,
+    AccessDenied,
+    ObjectNotSupported,
+    Vendor(u16),
+}
+
+impl ResponseCode {
+    pub fn from_u16(code: u16) -> Self {
+        match code {
+            RESPONSE_OK => Self::Ok,
+            RESPONSE_GENERAL_ERROR => Self::GeneralError,
+            RESPONSE_SESSION_NOT_OPEN => Self::SessionNotOpen,
+            RESPONSE_INVALID_TRANSACTION_ID => Self::InvalidTransactionId,
+            RESPONSE_OPERATION_NOT_SUPPORTED => Self::OperationNotSupported,
+            RESPONSE_PARAMETER_NOT_SUPPORTED => Self::ParameterNotSupported,
+            RESPONSE_INVALID_PARAMETER => Self::InvalidParameter,
+            RESPONSE_ACCESS_DENIED => Self::AccessDenied,
+            RESPONSE_OBJECT_NOT_SUPPORTED => Self::ObjectNotSupported,
+            other => Self::Vendor(other),
+        }
+    }
+
+    pub fn to_u16(self) -> u16 {
+        match self {
+            Self::Ok => RESPONSE_OK,
+            Self::GeneralError => RESPONSE_GENERAL_ERROR,
+            Self::SessionNotOpen => RESPONSE_SESSION_NOT_OPEN,
+            Self::InvalidTransactionId => RESPONSE_INVALID_TRANSACTION_ID,
+            Self::OperationNotSupported => RESPONSE_OPERATION_NOT_SUPPORTED,
+            Self::ParameterNotSupported => RESPONSE_PARAMETER_NOT_SUPPORTED,
+            Self::InvalidParameter => RESPONSE_INVALID_PARAMETER,
+            Self::AccessDenied => RESPONSE_ACCESS_DENIED,
+            Self::ObjectNotSupported => RESPONSE_OBJECT_NOT_SUPPORTED,
+            Self::Vendor(code) => code,
+        }
+    }
+
+    pub fn is_ok(self) -> bool {
+        self == Self::Ok
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ok => "OK",
+            Self::GeneralError => "GeneralError",
+            Self::SessionNotOpen => "SessionNotOpen",
+            Self::InvalidTransactionId => "InvalidTransactionID",
+            Self::OperationNotSupported => "OperationNotSupported",
+            Self::ParameterNotSupported => "ParameterNotSupported",
+            Self::InvalidParameter => "InvalidParameter",
+            Self::AccessDenied => "AccessDenied",
+            Self::ObjectNotSupported => "ObjectNotSupported",
+            Self::Vendor(_) => "VendorSpecific",
+        }
+    }
+}
+
+impl std::fmt::Display for ResponseCode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} (0x{:04X})", self.name(), self.to_u16())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, BinRead, BinWrite)]
 #[brw(little)]
@@ -25,7 +115,7 @@ pub struct PtpHeader {
     pub kind: u16,
     pub opcode: u16,
     pub transaction_id: u32,
-    pub parameters: [u32; 5],
+    pub parameters: [u32; MAX_PARAMETERS],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +130,12 @@ pub enum PtpError {
     ShortContainer,
     #[error("invalid container length {0}")]
     InvalidLength(usize),
+    #[error("too many parameters: {0} (maximum {MAX_PARAMETERS})")]
+    TooManyParameters(usize),
+    #[error("transaction {got} does not match expected transaction {expected}")]
+    UnexpectedTransaction { expected: u32, got: u32 },
+    #[error("stream ended before the transaction completed")]
+    UnexpectedEof,
     #[error(transparent)]
     Codec(#[from] binrw::Error),
     #[error("transport: {0}")]
@@ -47,13 +143,14 @@ pub enum PtpError {
 }
 
 impl PtpContainer {
-    pub fn new(kind: u16, opcode: u16, transaction_id: u32, parameters: [u32; 5]) -> Self {
-        let mut parameters = parameters;
-        let used = parameters
-            .iter()
-            .rposition(|value| *value != 0)
-            .map_or(0, |index| index + 1);
-        parameters[used..].fill(0);
+    /// Build a container from a fixed five-slot parameter array, preserved verbatim
+    /// (zero parameters are meaningful and must not be trimmed).
+    pub fn new(
+        kind: u16,
+        opcode: u16,
+        transaction_id: u32,
+        parameters: [u32; MAX_PARAMETERS],
+    ) -> Self {
         Self {
             header: PtpHeader {
                 length: CONTAINER_HEADER_SIZE as u32,
@@ -64,6 +161,25 @@ impl PtpContainer {
             },
             data: Vec::new(),
         }
+    }
+
+    /// Build a container from a slice of parameters, zero-padded to five slots.
+    pub fn with_params(
+        kind: u16,
+        opcode: u16,
+        transaction_id: u32,
+        parameters: &[u32],
+    ) -> Result<Self, PtpError> {
+        if parameters.len() > MAX_PARAMETERS {
+            return Err(PtpError::TooManyParameters(parameters.len()));
+        }
+        let mut slots = [0u32; MAX_PARAMETERS];
+        slots[..parameters.len()].copy_from_slice(parameters);
+        Ok(Self::new(kind, opcode, transaction_id, slots))
+    }
+
+    pub fn command(opcode: u16, transaction_id: u32, parameters: &[u32]) -> Result<Self, PtpError> {
+        Self::with_params(KIND_COMMAND, opcode, transaction_id, parameters)
     }
 
     pub fn with_data(mut self, data: impl Into<Vec<u8>>) -> Self {
@@ -84,20 +200,144 @@ impl PtpContainer {
         Ok(bytes)
     }
 
+    /// Decode one complete container. The slice may contain trailing bytes from
+    /// following containers; they are ignored (use `ContainerStream` to split them).
     pub fn decode(bytes: &[u8]) -> Result<Self, PtpError> {
+        match Self::decode_partial(bytes)? {
+            Some((container, _consumed)) => Ok(container),
+            None => Err(PtpError::InvalidLength(bytes.len())),
+        }
+    }
+
+    /// Decode if a complete container is present.
+    ///
+    /// Returns `Ok(None)` when `bytes` holds only a prefix of the declared
+    /// container, and `(container, consumed_bytes)` when complete.
+    pub fn decode_partial(bytes: &[u8]) -> Result<Option<(Self, usize)>, PtpError> {
         if bytes.len() < CONTAINER_HEADER_SIZE {
-            return Err(PtpError::ShortContainer);
+            return Ok(None);
         }
         let mut cursor = Cursor::new(bytes);
         let header = PtpHeader::read_le(&mut cursor)?;
         let declared = header.length as usize;
-        if declared < CONTAINER_HEADER_SIZE || declared > bytes.len() {
+        if declared < CONTAINER_HEADER_SIZE {
             return Err(PtpError::InvalidLength(declared));
         }
-        Ok(Self {
-            header,
-            data: bytes[CONTAINER_HEADER_SIZE..declared].to_vec(),
-        })
+        if bytes.len() < declared {
+            return Ok(None);
+        }
+        Ok(Some((
+            Self {
+                header,
+                data: bytes[CONTAINER_HEADER_SIZE..declared].to_vec(),
+            },
+            declared,
+        )))
+    }
+
+    pub fn response_code(&self) -> ResponseCode {
+        ResponseCode::from_u16(self.header.opcode)
+    }
+}
+
+/// Incremental splitter for a byte stream of containers (e.g. bulk-IN reads).
+#[derive(Debug, Default)]
+pub struct ContainerStream {
+    buffer: Vec<u8>,
+}
+
+impl ContainerStream {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) {
+        self.buffer.extend_from_slice(chunk);
+    }
+
+    pub fn next_container(&mut self) -> Result<Option<PtpContainer>, PtpError> {
+        match PtpContainer::decode_partial(&self.buffer)? {
+            Some((container, consumed)) => {
+                self.buffer.drain(..consumed);
+                Ok(Some(container))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    pub fn buffered_len(&self) -> usize {
+        self.buffer.len()
+    }
+}
+
+/// Assembles one transaction: optional data-phase containers followed by the
+/// matching response. Event containers are skipped.
+#[derive(Debug)]
+pub struct ResponseAssembler {
+    transaction_id: u32,
+    data: Vec<u8>,
+    complete: bool,
+}
+
+impl ResponseAssembler {
+    pub fn new(transaction_id: u32) -> Self {
+        Self {
+            transaction_id,
+            data: Vec::new(),
+            complete: false,
+        }
+    }
+
+    /// Feed one container. Returns the completed response (with any data-phase
+    /// payload prepended to its own data) once the response container arrives.
+    pub fn feed(&mut self, container: PtpContainer) -> Result<Option<PtpContainer>, PtpError> {
+        if self.complete {
+            return Err(PtpError::UnexpectedTransaction {
+                expected: self.transaction_id,
+                got: container.header.transaction_id,
+            });
+        }
+        match container.header.kind {
+            KIND_EVENT => Ok(None),
+            KIND_DATA => {
+                self.check_transaction(container.header.transaction_id)?;
+                self.data.extend_from_slice(&container.data);
+                Ok(None)
+            }
+            KIND_RESPONSE => {
+                self.check_transaction(container.header.transaction_id)?;
+                self.complete = true;
+                let mut response = container;
+                let mut merged = std::mem::take(&mut self.data);
+                merged.extend_from_slice(&response.data);
+                response.data = merged;
+                response.update_length();
+                Ok(Some(response))
+            }
+            other => Err(PtpError::Transport(format!(
+                "unexpected container kind 0x{other:04X} during transaction {}",
+                self.transaction_id
+            ))),
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    fn check_transaction(&self, got: u32) -> Result<(), PtpError> {
+        if got == self.transaction_id {
+            Ok(())
+        } else {
+            Err(PtpError::UnexpectedTransaction {
+                expected: self.transaction_id,
+                got,
+            })
+        }
     }
 }
 
@@ -114,10 +354,14 @@ pub trait Transport {
 mod tests {
     use super::*;
 
+    fn response(opcode: u16, txid: u32, data: &[u8]) -> PtpContainer {
+        PtpContainer::new(KIND_RESPONSE, opcode, txid, [0; 5]).with_data(data.to_vec())
+    }
+
     #[test]
     fn round_trip_command() {
-        let container =
-            PtpContainer::new(0x0001, OP_ENTER_SERVICE, 7, [0x2A, 0, 0, 0, 0]).with_data([1, 2, 3]);
+        let container = PtpContainer::new(KIND_COMMAND, OP_ENTER_SERVICE, 7, [0x2A, 0, 0, 0, 0])
+            .with_data([1, 2, 3]);
         let bytes = container.encode().unwrap();
         assert_eq!(bytes.len(), CONTAINER_HEADER_SIZE + 3);
         let decoded = PtpContainer::decode(&bytes).unwrap();
@@ -139,10 +383,106 @@ mod tests {
     }
 
     #[test]
+    fn parameters_preserve_inner_zeros() {
+        let container = PtpContainer::command(OP_READ_MEM_BLOCK, 3, &[0x1000, 0, 5]).unwrap();
+        assert_eq!(container.header.parameters, [0x1000, 0, 5, 0, 0]);
+    }
+
+    #[test]
+    fn too_many_parameters_rejected() {
+        let result = PtpContainer::command(OP_READ_MEM_BLOCK, 3, &[1, 2, 3, 4, 5, 6]);
+        assert!(matches!(result, Err(PtpError::TooManyParameters(6))));
+    }
+
+    #[test]
     fn reject_short_container() {
+        assert!(PtpContainer::decode_partial(&[0u8; 8]).unwrap().is_none());
         assert!(matches!(
             PtpContainer::decode(&[0u8; 8]),
-            Err(PtpError::ShortContainer)
+            Err(PtpError::InvalidLength(_))
+        ));
+    }
+
+    #[test]
+    fn decode_partial_reports_incomplete() {
+        let container = response(RESPONSE_OK, 1, b"hello world");
+        let bytes = container.encode().unwrap();
+        assert!(
+            PtpContainer::decode_partial(&bytes[..20])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            PtpContainer::decode_partial(&bytes[..bytes.len() - 1])
+                .unwrap()
+                .is_none()
+        );
+        let (decoded, consumed) = PtpContainer::decode_partial(&bytes).unwrap().unwrap();
+        assert_eq!(decoded, container);
+        assert_eq!(consumed, bytes.len());
+    }
+
+    #[test]
+    fn response_code_mapping_round_trips() {
+        for code in [
+            RESPONSE_OK,
+            RESPONSE_GENERAL_ERROR,
+            RESPONSE_SESSION_NOT_OPEN,
+            RESPONSE_INVALID_TRANSACTION_ID,
+            RESPONSE_OPERATION_NOT_SUPPORTED,
+            RESPONSE_PARAMETER_NOT_SUPPORTED,
+            RESPONSE_INVALID_PARAMETER,
+            RESPONSE_ACCESS_DENIED,
+            RESPONSE_OBJECT_NOT_SUPPORTED,
+        ] {
+            assert_eq!(ResponseCode::from_u16(code).to_u16(), code);
+        }
+        assert_eq!(ResponseCode::from_u16(0xA201), ResponseCode::Vendor(0xA201));
+        assert!(ResponseCode::Ok.is_ok());
+        assert!(!ResponseCode::GeneralError.is_ok());
+    }
+
+    #[test]
+    fn stream_splits_concatenated_containers() {
+        let first = response(RESPONSE_OK, 1, b"ab");
+        let second = response(RESPONSE_OK, 2, b"cde");
+        let mut joined = first.encode().unwrap();
+        joined.extend_from_slice(&second.encode().unwrap());
+
+        let mut stream = ContainerStream::new();
+        stream.push(&joined[..10]);
+        assert!(stream.next_container().unwrap().is_none());
+        stream.push(&joined[10..]);
+        assert_eq!(stream.next_container().unwrap(), Some(first));
+        assert_eq!(stream.next_container().unwrap(), Some(second));
+        assert!(stream.is_empty());
+    }
+
+    #[test]
+    fn assembler_merges_data_phase_and_skips_events() {
+        let mut assembler = ResponseAssembler::new(9);
+        let data = PtpContainer::new(KIND_DATA, OP_READ_MEM_DIRECT, 9, [0; 5]).with_data(b"ab");
+        assert!(assembler.feed(data).unwrap().is_none());
+        let event = PtpContainer::new(KIND_EVENT, 0x4001, 9, [0; 5]);
+        assert!(assembler.feed(event).unwrap().is_none());
+        let done = assembler
+            .feed(response(RESPONSE_OK, 9, b"cd"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.data, b"abcd");
+        assert!(assembler.is_complete());
+    }
+
+    #[test]
+    fn assembler_rejects_transaction_mismatch() {
+        let mut assembler = ResponseAssembler::new(9);
+        let wrong = response(RESPONSE_OK, 10, b"");
+        assert!(matches!(
+            assembler.feed(wrong),
+            Err(PtpError::UnexpectedTransaction {
+                expected: 9,
+                got: 10
+            })
         ));
     }
 }

@@ -1,14 +1,16 @@
 use rusb::{Context, Device, DeviceHandle, UsbContext};
 
 use nikon_ptp_core::{
-    CONTAINER_HEADER_SIZE, OP_CLOSE_SESSION, OP_OPEN_SESSION, PtpContainer, PtpError, Transport,
-    VENDOR_ID_NIKON,
+    ContainerStream, OP_CLOSE_SESSION, OP_OPEN_SESSION, PtpContainer, PtpError, ResponseAssembler,
+    Transport, VENDOR_ID_NIKON,
 };
 
 const BULK_OUT: u8 = 0x01;
 const BULK_IN: u8 = 0x81;
 const INTERFACE: u8 = 0;
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const READ_CHUNK: usize = 64 * 1024;
+const MAX_TRANSACTION_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceDescriptor {
@@ -89,29 +91,52 @@ impl Transport for PtpSession {
         parameters: &[u32],
         data: &[u8],
     ) -> Result<PtpContainer, PtpError> {
-        let mut header_parameters = [0u32; 5];
-        header_parameters[..parameters.len().min(5)]
-            .copy_from_slice(&parameters[..parameters.len().min(5)]);
-        let request = PtpContainer::new(
-            0x0001,
-            opcode,
-            self.next_transaction_id(),
-            header_parameters,
-        )
-        .with_data(data);
-        self.handle
-            .write_bulk(BULK_OUT, &request.encode()?, TIMEOUT)
-            .map_err(transport_error)?;
+        let transaction_id = self.next_transaction_id();
+        let request = PtpContainer::command(opcode, transaction_id, parameters)?.with_data(data);
+        let encoded = request.encode()?;
+        self.write_all(&encoded)?;
 
-        let mut buffer = vec![0u8; 64 * 1024];
-        let read = self
-            .handle
-            .read_bulk(BULK_IN, &mut buffer, TIMEOUT)
-            .map_err(transport_error)?;
-        if read < CONTAINER_HEADER_SIZE {
-            return Err(PtpError::ShortContainer);
+        let mut stream = ContainerStream::new();
+        let mut assembler = ResponseAssembler::new(transaction_id);
+        let mut received: usize = 0;
+        loop {
+            while let Some(container) = stream.next_container()? {
+                if let Some(response) = assembler.feed(container)? {
+                    return Ok(response);
+                }
+            }
+            if received > MAX_TRANSACTION_BYTES {
+                return Err(PtpError::Transport(format!(
+                    "transaction exceeded {MAX_TRANSACTION_BYTES} bytes without a response"
+                )));
+            }
+            let mut buffer = vec![0u8; READ_CHUNK];
+            let read = self
+                .handle
+                .read_bulk(BULK_IN, &mut buffer, TIMEOUT)
+                .map_err(transport_error)?;
+            if read == 0 {
+                return Err(PtpError::UnexpectedEof);
+            }
+            received += read;
+            stream.push(&buffer[..read]);
         }
-        PtpContainer::decode(&buffer[..read])
+    }
+}
+
+impl PtpSession {
+    fn write_all(&self, mut data: &[u8]) -> Result<(), PtpError> {
+        while !data.is_empty() {
+            let written = self
+                .handle
+                .write_bulk(BULK_OUT, data, TIMEOUT)
+                .map_err(transport_error)?;
+            if written == 0 {
+                return Err(PtpError::UnexpectedEof);
+            }
+            data = &data[written..];
+        }
+        Ok(())
     }
 }
 

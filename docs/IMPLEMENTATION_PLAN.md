@@ -45,6 +45,8 @@ Variable parameter-count handling in `PtpContainer::new`, response-code mapping,
 
 **Exit:** `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
 
+**Status:** done. `PtpContainer::with_params`/`command` validate parameter counts (max 5, zeros preserved); `ResponseCode` maps all standard response codes plus vendor passthrough; `decode_partial` + `ContainerStream` + `ResponseAssembler` handle split/coalesced bulk reads and merge data phases before the response; USB reads loop until the matching response (64 MiB guard) and writes loop over partial writes. `nikon-service` maps non-OK responses to typed `Rejected(ResponseCode)`; fake-transport tests record requests and cover rejections and vendor codes. 15 Rust tests pass.
+
 ## T4 — Profile registry and genericity
 
 Validate TOML on load; select profile by USB PID + `FE01/FE02`; derive the D90 profile from its firmware and service manual; extend the genericity check for new constants.
