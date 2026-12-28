@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+//! Desktop GUI for the Nikon service toolbox.
+//!
+//! Layout follows a two-pane design: a fixed sidebar with the connected
+//! bodies and a main pane with a header (identity + badges), pill tabs and
+//! content cards. Fast operations (device list) run automatically; slow
+//! service-mode reads sit behind dedicated buttons and worker tasks.
+
 use std::path::Path;
 
-use iced::widget::{button, column, container, pick_list, text};
-use iced::{Color, Element, Task};
+use iced::widget::{Space, button, column, container, row, scrollable, text};
+use iced::{Color, Element, Font, Length, Task, Theme, alignment, color};
 use nikon_app::{App, Command};
 use nikon_models::ProfileRegistry;
 
@@ -18,6 +25,39 @@ const GUI_COMMANDS: &[Command] = &[
     },
     Command::DumpAll { out: None },
 ];
+
+// --- Palette ----------------------------------------------------------------
+
+mod palette {
+    use super::{Color, color};
+
+    /// Window background.
+    pub const BACKGROUND: Color = color!(0x0D1117);
+    /// Card / panel background.
+    pub const PANEL: Color = color!(0x151B23);
+    /// Panel border.
+    pub const BORDER: Color = color!(0x2A3139);
+    /// Elevated surface (hover, selected tabs).
+    pub const SURFACE: Color = color!(0x1C2128);
+    /// Primary text.
+    pub const TEXT: Color = color!(0xE6EDF3);
+    /// Muted secondary text.
+    pub const MUTED: Color = color!(0x8B949E);
+    /// Accent: Nikon yellow, used for primary actions and selection.
+    pub const ACCENT: Color = color!(0xFFE100);
+    /// Text placed on top of the accent color.
+    pub const ON_ACCENT: Color = color!(0x111111);
+    /// Positive state (verified / exact match).
+    pub const SUCCESS: Color = color!(0x3FB950);
+    /// Warning state (pid-only match, warnings).
+    pub const WARNING: Color = color!(0xD29922);
+    /// Error state.
+    pub const DANGER: Color = color!(0xF85149);
+    /// Informational accent.
+    pub const INFO: Color = color!(0x58A6FF);
+}
+
+// --- Model ------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Tab {
@@ -34,14 +74,23 @@ enum BusyKind {
     Dump,
 }
 
+impl BusyKind {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Refresh => "Refreshing device list…",
+            Self::Counters => "Reading counters — the body enters service mode…",
+            Self::Dump => "Dumping memory regions…",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Message {
     Refresh,
-    BodyPicked(CameraChoice),
+    BodyPicked(u8, u8),
     TabPicked(Tab),
     /// Fast device report finished (identity + profile match).
     Loaded(Result<Vec<String>, String>),
-    /// Slow per-body status read requested.
     ReadCounters,
     /// Slow per-body status read finished.
     StatusLoaded {
@@ -59,12 +108,13 @@ enum Message {
 struct DeviceView {
     bus: u8,
     address: u8,
-    /// USB location line, e.g. `bus 1 device 1 pid 0x1111`.
-    bus_line: String,
+    /// USB product id as reported by the location line, e.g. `0x1234`.
+    pid: Option<String>,
     model: Option<String>,
     version: Option<String>,
     serial: Option<String>,
-    profile_line: Option<String>,
+    profile_model: Option<String>,
+    profile_firmware: Option<String>,
     match_exact: bool,
     match_seen: bool,
     warnings: Vec<String>,
@@ -75,29 +125,6 @@ struct DeviceView {
 impl DeviceView {
     fn key(&self) -> (u8, u8) {
         (self.bus, self.address)
-    }
-
-    /// Picker label: model when known, bus line otherwise.
-    fn choice_label(&self) -> String {
-        let id = format!("bus {} device {}", self.bus, self.address);
-        match &self.model {
-            Some(model) => format!("{model} ({id})"),
-            None => id,
-        }
-    }
-}
-
-/// Pick-list entry for the camera selector.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CameraChoice {
-    bus: u8,
-    address: u8,
-    label: String,
-}
-
-impl std::fmt::Display for CameraChoice {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.label)
     }
 }
 
@@ -112,6 +139,8 @@ struct State {
     status_error: Option<String>,
     dump_output: Vec<String>,
 }
+
+// --- Program ----------------------------------------------------------------
 
 fn load_app() -> Result<App, String> {
     ProfileRegistry::load_dir(Path::new("profiles"))
@@ -173,162 +202,6 @@ fn run_dump() -> Task<Message> {
     )
 }
 
-/// Turns a raw `info` line into a labelled `key: value` counter/stamp pair.
-fn parse_pair(content: &str) -> Option<(String, String)> {
-    let (key, value) = content.split_once(':')?;
-    Some((key.trim().to_owned(), value.trim().to_owned()))
-}
-
-fn parse_devices(lines: &[String]) -> (Vec<DeviceView>, Vec<String>) {
-    let mut devices = Vec::new();
-    let mut errors = Vec::new();
-    let mut current: Option<DeviceView> = None;
-
-    for line in lines {
-        let body = line.trim_start();
-        let indented = line.starts_with(' ') || line.starts_with('\t');
-        match () {
-            _ if body.starts_with("failed to load profiles") || body.starts_with("io error") => {
-                errors.push(body.to_owned());
-            }
-            _ if body.starts_with("bus ") => {
-                if let Some(device) = current.take() {
-                    devices.push(device);
-                }
-                let mut device = DeviceView {
-                    bus_line: body.to_owned(),
-                    ..DeviceView::default()
-                };
-                // bus_line: `bus <b> device <a> pid 0x…`
-                let mut parts = body.split_whitespace();
-                device.bus = parts.nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-                device.address = parts.nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-                current = Some(device);
-            }
-            // Top-level `profile <model> ... pids [...]` lines end a device block.
-            _ if !indented && body.starts_with("profile ") && body.contains(" pids ") => {
-                if let Some(device) = current.take() {
-                    devices.push(device);
-                }
-            }
-            _ if !indented => {
-                if let Some(device) = current.take() {
-                    devices.push(device);
-                }
-                errors.push(body.to_owned());
-            }
-            _ => {
-                let Some(device) = current.as_mut() else {
-                    errors.push(body.to_owned());
-                    continue;
-                };
-                if let Some(rest) = body.strip_prefix("device model=") {
-                    let mut parts = rest.split(" version=");
-                    device.model = parts
-                        .next()
-                        .map(|value| value.trim().trim_matches('"').to_owned());
-                    let tail = parts.next().unwrap_or_default();
-                    let mut fields = tail.split(" serial=");
-                    device.version = fields
-                        .next()
-                        .map(|value| value.trim().trim_matches('"').to_owned());
-                    device.serial = fields
-                        .next()
-                        .map(|value| value.trim().trim_matches('"').to_owned());
-                } else if body.starts_with("profile ") {
-                    device.profile_line = Some(body.to_owned());
-                    device.match_seen = true;
-                    device.match_exact = body.contains("match Exact");
-                } else if body.starts_with("warning:") {
-                    device
-                        .warnings
-                        .push(body.trim_start_matches("warning:").trim().to_owned());
-                }
-            }
-        }
-    }
-    if let Some(device) = current.take() {
-        devices.push(device);
-    }
-    (devices, errors)
-}
-
-/// Counters and stamps parsed from a `status` run.
-type ParsedStatus = (Vec<(String, String)>, Vec<(String, String)>);
-
-fn parse_status_lines(lines: &[String]) -> ParsedStatus {
-    let mut counters = Vec::new();
-    let mut stamps = Vec::new();
-    for line in lines {
-        let body = line.trim_start();
-        if (body.starts_with("shutter count:") || body.starts_with("error events:"))
-            && let Some(pair) = parse_pair(body)
-        {
-            counters.push(pair);
-        } else if (body.starts_with("event stamp:") || body.starts_with("timestamp:"))
-            && let Some(pair) = parse_pair(body)
-        {
-            stamps.push(pair);
-        }
-    }
-    (counters, stamps)
-}
-
-fn labelled(label: &str, value: &str) -> Element<'static, Message> {
-    text(format!("{label}: {value}")).into()
-}
-
-fn section(
-    title: &'static str,
-    children: Vec<Element<'static, Message>>,
-) -> Element<'static, Message> {
-    let mut section = column![text(title).size(16)].spacing(2);
-    for child in children {
-        section = section.push(child);
-    }
-    container(section)
-        .padding(8)
-        .style(|_| container::Style {
-            background: Some(iced::Background::Color(Color::from_rgb(0.14, 0.14, 0.14))),
-            border: iced::Border {
-                radius: 4.0.into(),
-                width: 1.0,
-                color: Color::from_rgb(0.35, 0.35, 0.35),
-            },
-            ..container::Style::default()
-        })
-        .into()
-}
-
-fn identity_section(device: &DeviceView) -> Element<'static, Message> {
-    let mut children: Vec<Element<'static, Message>> = vec![text(device.bus_line.clone()).into()];
-    if let Some(model) = &device.model {
-        children.push(labelled("model", model));
-    }
-    if let Some(version) = &device.version {
-        children.push(labelled("firmware", version));
-    }
-    if let Some(serial) = &device.serial {
-        children.push(labelled("serial", serial));
-    }
-    let match_line = match (device.match_seen, device.match_exact) {
-        (true, true) => Some(labelled("profile match", "Exact")),
-        (true, false) => Some(labelled("profile match", "PID only")),
-        (false, _) => None,
-    };
-    if let Some(line) = match_line {
-        children.push(line);
-    }
-    for warning in &device.warnings {
-        children.push(
-            text(format!("warning: {warning}"))
-                .color(Color::from_rgb(0.9, 0.7, 0.2))
-                .into(),
-        );
-    }
-    section("Identity", children)
-}
-
 fn update(state: &mut State, message: Message) -> Task<Message> {
     match message {
         Message::Refresh => {
@@ -362,8 +235,8 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::BodyPicked(choice) => {
-            state.selected = Some((choice.bus, choice.address));
+        Message::BodyPicked(bus, address) => {
+            state.selected = Some((bus, address));
             state.status_error = None;
             Task::none()
         }
@@ -425,134 +298,748 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
     }
 }
 
-fn selected_device(state: &State) -> Option<DeviceView> {
-    let key = state.selected?;
-    state.devices.iter().find(|d| d.key() == key).cloned()
+// --- Parsing ----------------------------------------------------------------
+
+/// Turns a raw line into a labelled `key: value` pair.
+fn parse_pair(content: &str) -> Option<(String, String)> {
+    let (key, value) = content.split_once(':')?;
+    Some((key.trim().to_owned(), value.trim().to_owned()))
 }
 
-fn tabs_row(state: &State) -> Element<'static, Message> {
-    let mut row = iced::widget::Row::new().spacing(4);
-    for (tab, label) in [
-        (Tab::Identity, "Identity"),
-        (Tab::Counters, "Counters"),
-        (Tab::Memory, "Memory"),
-    ] {
-        let marker = if state.tab == tab { "▸ " } else { "" };
-        row = row.push(button(text(format!("{marker}{label}"))).on_press(Message::TabPicked(tab)));
+fn parse_devices(lines: &[String]) -> (Vec<DeviceView>, Vec<String>) {
+    let mut devices = Vec::new();
+    let mut errors = Vec::new();
+    let mut current: Option<DeviceView> = None;
+
+    for line in lines {
+        let body = line.trim_start();
+        let indented = line.starts_with(' ') || line.starts_with('\t');
+        match () {
+            _ if body.starts_with("failed to load profiles") || body.starts_with("io error") => {
+                errors.push(body.to_owned());
+            }
+            _ if body.starts_with("bus ") => {
+                if let Some(device) = current.take() {
+                    devices.push(device);
+                }
+                let tokens: Vec<&str> = body.split_whitespace().collect();
+                let device = DeviceView {
+                    bus: tokens.get(1).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    address: tokens.get(3).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    pid: tokens
+                        .iter()
+                        .position(|token| *token == "pid")
+                        .and_then(|index| tokens.get(index + 1))
+                        .map(|pid| (*pid).to_owned()),
+                    model: None,
+                    version: None,
+                    serial: None,
+                    profile_model: None,
+                    profile_firmware: None,
+                    match_exact: false,
+                    match_seen: false,
+                    warnings: Vec::new(),
+                    counters: Vec::new(),
+                    stamps: Vec::new(),
+                };
+                current = Some(device);
+            }
+            // Top-level `profile <model> ... pids [...]` lines end a device block.
+            _ if !indented && body.starts_with("profile ") && body.contains(" pids ") => {
+                if let Some(device) = current.take() {
+                    devices.push(device);
+                }
+            }
+            _ if !indented => {
+                if let Some(device) = current.take() {
+                    devices.push(device);
+                }
+                errors.push(body.to_owned());
+            }
+            _ => {
+                let Some(device) = current.as_mut() else {
+                    errors.push(body.to_owned());
+                    continue;
+                };
+                if let Some(rest) = body.strip_prefix("device model=") {
+                    let mut parts = rest.split(" version=");
+                    device.model = parts
+                        .next()
+                        .map(|value| value.trim().trim_matches('"').to_owned());
+                    let tail = parts.next().unwrap_or_default();
+                    let mut fields = tail.split(" serial=");
+                    device.version = fields
+                        .next()
+                        .map(|value| value.trim().trim_matches('"').to_owned());
+                    device.serial = fields
+                        .next()
+                        .map(|value| value.trim().trim_matches('"').to_owned());
+                } else if body.starts_with("profile ") {
+                    // `profile <model> firmware <fw> match <kind> writes_allowed=…`
+                    let mut tokens = body.split_whitespace();
+                    device.profile_model = tokens.nth(1).map(str::to_owned);
+                    device.profile_firmware = tokens
+                        .find_map(|token| token.parse::<f32>().ok())
+                        .map(|value| {
+                            if value.fract() == 0.0 {
+                                format!("{}", value as u32)
+                            } else {
+                                format!("{value}")
+                            }
+                        });
+                    device.match_seen = true;
+                    device.match_exact = body.contains("match Exact");
+                } else if body.starts_with("warning:") {
+                    device
+                        .warnings
+                        .push(body.trim_start_matches("warning:").trim().to_owned());
+                }
+            }
+        }
     }
-    row.into()
+    if let Some(device) = current.take() {
+        devices.push(device);
+    }
+    (devices, errors)
+}
+
+/// Counters and stamps parsed from a `status` run.
+type ParsedStatus = (Vec<(String, String)>, Vec<(String, String)>);
+
+fn parse_status_lines(lines: &[String]) -> ParsedStatus {
+    let mut counters = Vec::new();
+    let mut stamps = Vec::new();
+    for line in lines {
+        let body = line.trim_start();
+        if (body.starts_with("shutter count:") || body.starts_with("error events:"))
+            && let Some(pair) = parse_pair(body)
+        {
+            counters.push(pair);
+        } else if (body.starts_with("event stamp:") || body.starts_with("timestamp:"))
+            && let Some(pair) = parse_pair(body)
+        {
+            stamps.push(pair);
+        }
+    }
+    (counters, stamps)
+}
+
+/// Groups digits of a plain-integer string with `,` separators.
+/// Returns the input unchanged when it is not a plain integer.
+fn group_digits(value: &str) -> String {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.to_owned();
+    }
+    let len = value.len();
+    let mut grouped = String::with_capacity(len + len / 3);
+    for (index, digit) in value.char_indices() {
+        if index > 0 && (len - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+// --- Styling ----------------------------------------------------------------
+
+fn panel_style(theme: &Theme) -> container::Style {
+    let palette = theme.palette();
+    container::Style {
+        background: Some(palette.background.into()),
+        border: iced::Border::default(),
+        ..container::Style::default()
+    }
+}
+
+fn card_style() -> container::Style {
+    container::Style {
+        background: Some(palette::PANEL.into()),
+        border: iced::Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: palette::BORDER,
+        },
+        ..container::Style::default()
+    }
+}
+
+fn badge_style(background: Color, foreground: Color) -> container::Style {
+    container::Style {
+        background: Some(iced::Background::Color(Color {
+            a: 0.18,
+            ..background
+        })),
+        border: iced::Border {
+            radius: 4.0.into(),
+            width: 1.0,
+            color: Color {
+                a: 0.4,
+                ..background
+            },
+        },
+        text_color: Some(foreground),
+        ..container::Style::default()
+    }
+}
+
+fn callout_style(color: Color) -> container::Style {
+    container::Style {
+        background: Some(Color { a: 0.10, ..color }.into()),
+        border: iced::Border {
+            radius: 6.0.into(),
+            width: 1.0,
+            color: Color { a: 0.45, ..color },
+        },
+        ..container::Style::default()
+    }
+}
+
+fn sidebar_item_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let background = if selected {
+            Some(palette::SURFACE)
+        } else if hovered {
+            Some(Color {
+                a: 0.5,
+                ..palette::SURFACE
+            })
+        } else {
+            None
+        };
+        button::Style {
+            background: background.map(iced::Background::Color),
+            text_color: if selected {
+                palette::TEXT
+            } else {
+                palette::MUTED
+            },
+            border: iced::Border {
+                radius: 8.0.into(),
+                width: 1.0,
+                color: if selected {
+                    palette::ACCENT.scale_alpha(0.55)
+                } else {
+                    Color::TRANSPARENT
+                },
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+fn primary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let (background, text_color) = match status {
+        button::Status::Hovered => (
+            Color {
+                a: 0.85,
+                ..palette::ACCENT
+            },
+            palette::ON_ACCENT,
+        ),
+        button::Status::Pressed => (
+            Color {
+                a: 0.7,
+                ..palette::ACCENT
+            },
+            palette::ON_ACCENT,
+        ),
+        button::Status::Disabled => (
+            Color {
+                a: 0.25,
+                ..palette::ACCENT
+            },
+            palette::MUTED,
+        ),
+        button::Status::Active => (palette::ACCENT, palette::ON_ACCENT),
+    };
+    button::Style {
+        background: Some(iced::Background::Color(background)),
+        text_color,
+        border: iced::Border {
+            radius: 8.0.into(),
+            width: 1.0,
+            color: Color::TRANSPARENT,
+        },
+        ..button::Style::default()
+    }
+}
+
+fn tab_button_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        if selected {
+            button::Style {
+                background: Some(iced::Background::Color(palette::SURFACE)),
+                text_color: palette::ACCENT,
+                border: iced::Border {
+                    radius: 8.0.into(),
+                    width: 1.0,
+                    color: palette::ACCENT.scale_alpha(0.55),
+                },
+                ..button::Style::default()
+            }
+        } else {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: hovered.then_some(iced::Background::Color(palette::SURFACE)),
+                text_color: if hovered {
+                    palette::TEXT
+                } else {
+                    palette::MUTED
+                },
+                border: iced::Border {
+                    radius: 8.0.into(),
+                    width: 1.0,
+                    color: Color::TRANSPARENT,
+                },
+                ..button::Style::default()
+            }
+        }
+    }
+}
+
+// --- Widgets ----------------------------------------------------------------
+
+fn badge(label: &str, background: Color, foreground: Color) -> Element<'static, Message> {
+    container(
+        text(label.to_owned())
+            .size(11)
+            .font(Font::MONOSPACE)
+            .color(foreground),
+    )
+    .padding([3, 8])
+    .style(move |_| badge_style(background, foreground))
+    .into()
+}
+
+fn match_badge(device: &DeviceView) -> Element<'static, Message> {
+    match (device.match_seen, device.match_exact) {
+        (true, true) => badge("PROFILE · EXACT", palette::SUCCESS, palette::SUCCESS),
+        (true, false) => badge("PROFILE · PID ONLY", palette::WARNING, palette::WARNING),
+        (false, _) => badge("NO PROFILE", palette::MUTED, palette::MUTED),
+    }
+}
+
+/// A `label ..... value` row with the value right-aligned in monospace.
+fn key_value(label: &str, value: &str) -> Element<'static, Message> {
+    row![
+        text(label.to_owned()).color(palette::MUTED),
+        Space::new().width(Length::Fill),
+        text(value.to_owned())
+            .font(Font::MONOSPACE)
+            .color(palette::TEXT),
+    ]
+    .into()
+}
+
+fn card(
+    title: &'static str,
+    children: Vec<Element<'static, Message>>,
+) -> Element<'static, Message> {
+    let mut content = column![text(title).size(13).color(palette::MUTED)].spacing(8);
+    for child in children {
+        content = content.push(child);
+    }
+    container(content)
+        .padding(16)
+        .style(|_| card_style())
+        .into()
+}
+
+fn stat_tile(label: &str, value: &str) -> Element<'static, Message> {
+    let display = group_digits(value);
+    container(
+        column![
+            text(display)
+                .size(30)
+                .font(Font::MONOSPACE)
+                .color(if value == "unavailable" {
+                    palette::MUTED
+                } else {
+                    palette::ACCENT
+                }),
+            text(label.to_owned()).size(12).color(palette::MUTED),
+        ]
+        .spacing(4),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(|_| card_style())
+    .into()
+}
+
+fn callout(message: &str, color: Color) -> Element<'static, Message> {
+    container(text(message.to_owned()).size(13).color(color))
+        .padding([10, 14])
+        .style(move |_| callout_style(color))
+        .into()
+}
+
+// --- Layout -----------------------------------------------------------------
+
+const SIDEBAR_WIDTH: f32 = 248.0;
+
+fn sidebar(state: &State) -> Element<'_, Message> {
+    let logo = row![
+        container(text("N").size(15).color(palette::ON_ACCENT))
+            .padding([4, 9])
+            .style(|_| container::Style {
+                background: Some(palette::ACCENT.into()),
+                border: iced::Border {
+                    radius: 6.0.into(),
+                    ..iced::Border::default()
+                },
+                ..container::Style::default()
+            }),
+        column![
+            text("Nikon Service Tool").size(14),
+            text("camera diagnostics").size(11).color(palette::MUTED),
+        ]
+        .spacing(1),
+    ]
+    .spacing(10)
+    .align_y(iced::Alignment::Center);
+
+    let refresh = button(
+        text(if state.busy == Some(BusyKind::Refresh) {
+            "Refreshing…"
+        } else {
+            "Refresh"
+        })
+        .color(palette::ON_ACCENT),
+    )
+    .padding([8, 0])
+    .width(Length::Fill)
+    .style(primary_button_style)
+    .on_press_maybe((state.busy.is_none()).then_some(Message::Refresh));
+
+    let mut bodies = column![text("CONNECTED BODIES").size(10).color(palette::MUTED)].spacing(4);
+    if state.devices.is_empty() {
+        bodies = bodies.push(
+            text(if state.busy == Some(BusyKind::Refresh) {
+                "scanning…"
+            } else {
+                "none found"
+            })
+            .size(12)
+            .color(palette::MUTED),
+        );
+    }
+    for device in &state.devices {
+        let selected = state.selected == Some(device.key());
+        let label = device
+            .model
+            .clone()
+            .unwrap_or_else(|| "Unknown body".to_owned());
+        let subtitle = format!("bus {} · device {}", device.bus, device.address);
+        bodies = bodies.push(
+            button(
+                column![
+                    text(label.clone()).size(13).color(if selected {
+                        palette::TEXT
+                    } else {
+                        palette::MUTED
+                    }),
+                    text(subtitle).size(11).color(palette::MUTED),
+                ]
+                .spacing(2),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(sidebar_item_style(selected))
+            .on_press(Message::BodyPicked(device.bus, device.address)),
+        );
+    }
+
+    let footer_text = match &state.busy {
+        Some(kind) => kind.label().to_owned(),
+        None => "idle".to_owned(),
+    };
+
+    container(
+        column![
+            logo,
+            refresh,
+            Space::new().height(Length::Fixed(18.0)),
+            bodies,
+            Space::new().height(Length::Fill),
+            text(footer_text).size(11).color(palette::MUTED),
+        ]
+        .spacing(10)
+        .padding(16),
+    )
+    .width(Length::Fixed(SIDEBAR_WIDTH))
+    .height(Length::Fill)
+    .style(panel_style)
+    .into()
+}
+
+fn header(device: &DeviceView) -> Element<'static, Message> {
+    let title = device
+        .model
+        .clone()
+        .unwrap_or_else(|| "Unknown body".to_owned());
+    let mut meta = vec![format!("bus {} · device {}", device.bus, device.address)];
+    if let Some(pid) = &device.pid {
+        meta.push(format!("pid {pid}"));
+    }
+    if let Some(firmware) = &device.version {
+        meta.push(format!("firmware {firmware}"));
+    }
+    if let Some(serial) = &device.serial {
+        meta.push(format!("serial {serial}"));
+    }
+
+    let badges = match &device.version {
+        Some(firmware) => row![
+            badge(&format!("FW {firmware}"), palette::INFO, palette::INFO),
+            match_badge(device)
+        ]
+        .spacing(6),
+        None => row![match_badge(device)].spacing(6),
+    };
+
+    container(
+        column![
+            row![
+                text(title).size(26),
+                Space::new().width(Length::Fill),
+                badges
+            ]
+            .align_y(iced::Alignment::Center),
+            text(meta.join("   ·   ")).size(12).color(palette::MUTED),
+        ]
+        .spacing(6),
+    )
+    .width(Length::Fill)
+    .into()
+}
+
+fn tabs(state: &State) -> Element<'static, Message> {
+    row![
+        tab_button(Tab::Identity, "Identity", state.tab),
+        tab_button(Tab::Counters, "Counters", state.tab),
+        tab_button(Tab::Memory, "Memory", state.tab),
+    ]
+    .spacing(6)
+    .into()
+}
+
+fn tab_button(tab: Tab, label: &'static str, selected_tab: Tab) -> Element<'static, Message> {
+    button(text(label).size(13))
+        .padding([7, 16])
+        .style(tab_button_style(tab == selected_tab))
+        .on_press(Message::TabPicked(tab))
+        .into()
+}
+
+fn identity_tab(device: &DeviceView) -> Element<'static, Message> {
+    let mut fields: Vec<Element<'static, Message>> = Vec::new();
+    let mut identity_rows = vec![key_value(
+        "Bus / device",
+        &format!("{} / {}", device.bus, device.address),
+    )];
+    if let Some(model) = &device.model {
+        identity_rows.push(key_value("Model", model));
+    }
+    if let Some(version) = &device.version {
+        identity_rows.push(key_value("Firmware", version));
+    }
+    if let Some(serial) = &device.serial {
+        identity_rows.push(key_value("Serial", serial));
+    }
+    if let Some(pid) = &device.pid {
+        identity_rows.push(key_value("USB PID", pid));
+    }
+    if let Some(model) = &device.profile_model {
+        identity_rows.push(key_value("Profile", model));
+    }
+    if let Some(firmware) = &device.profile_firmware {
+        identity_rows.push(key_value("Profile firmware", firmware));
+    }
+    fields.push(card("IDENTITY", identity_rows));
+    for warning in &device.warnings {
+        fields.push(callout(warning, palette::WARNING));
+    }
+    column(fields)
+        .spacing(12)
+        .push(Space::new().height(Length::Fill))
+        .into()
 }
 
 fn counters_tab(state: &State, device: &DeviceView) -> Element<'static, Message> {
-    let mut children: Vec<Element<'static, Message>> = vec![
-        button("Read counters")
-            .on_press(Message::ReadCounters)
-            .into(),
-    ];
-    if state.busy == Some(BusyKind::Counters) {
-        children.push(text("Reading counters…").into());
-    }
+    let read = button(text("Read counters").color(palette::ON_ACCENT))
+        .padding([8, 16])
+        .style(primary_button_style)
+        .on_press_maybe((state.busy.is_none()).then_some(Message::ReadCounters));
+
+    let mut content = column![
+        row![
+            read,
+            text(if state.busy == Some(BusyKind::Counters) {
+                "reading — the body enters service mode…"
+            } else if device.counters.is_empty() {
+                "not read yet — service-mode EEPROM read"
+            } else {
+                ""
+            })
+            .size(12)
+            .color(palette::MUTED),
+        ]
+        .spacing(12)
+    ]
+    .spacing(12);
+
     if let Some(error) = &state.status_error {
-        children.push(
-            text(error.clone())
-                .color(Color::from_rgb(0.9, 0.3, 0.3))
-                .into(),
-        );
+        content = content.push(callout(error, palette::DANGER));
     }
-    if device.counters.is_empty() {
-        children.push(text("not read yet — press Read counters").into());
-    } else {
-        for (key, value) in &device.counters {
-            children.push(labelled(key, value));
-        }
+    if !device.counters.is_empty() {
+        let tiles: Vec<Element<'static, Message>> = device
+            .counters
+            .iter()
+            .map(|(label, value)| stat_tile(label, value))
+            .collect();
+        content = content.push(row(tiles).spacing(10));
     }
     if !device.stamps.is_empty() {
-        for (key, value) in &device.stamps {
-            children.push(labelled(key, value));
-        }
+        content = content.push(card(
+            "STAMPS",
+            device
+                .stamps
+                .iter()
+                .map(|(label, value)| key_value(label, value))
+                .collect(),
+        ));
     }
-    section("Diagnostics (slow service-mode reads)", children)
+
+    column![card("DIAGNOSTIC COUNTERS", vec![content.into()])]
+        .push(Space::new().height(Length::Fill))
+        .into()
 }
 
-fn memory_tab(state: &State, device: &DeviceView) -> Element<'static, Message> {
-    let mut children: Vec<Element<'static, Message>> =
-        vec![button("Dump regions").on_press(Message::DumpAll).into()];
-    if state.busy == Some(BusyKind::Dump) {
-        children.push(text("Dumping…").into());
-    }
+fn memory_tab(state: &State) -> Element<'static, Message> {
+    let dump = button(text("Dump regions").color(palette::ON_ACCENT))
+        .padding([8, 16])
+        .style(primary_button_style)
+        .on_press_maybe((state.busy.is_none()).then_some(Message::DumpAll));
+
+    let mut log_lines: Vec<Element<'static, Message>> = Vec::new();
     if state.dump_output.is_empty() {
-        children.push(text("no dump run yet in this session").into());
+        log_lines.push(
+            text(if state.busy == Some(BusyKind::Dump) {
+                "dumping…"
+            } else {
+                "no dump run yet in this session"
+            })
+            .size(12)
+            .color(palette::MUTED)
+            .into(),
+        );
     } else {
         for line in &state.dump_output {
-            children.push(text(line.clone()).into());
+            log_lines.push(
+                text(line.clone())
+                    .size(12)
+                    .font(Font::MONOSPACE)
+                    .color(palette::TEXT)
+                    .into(),
+            );
         }
     }
-    let _ = device;
-    section("Memory dumps (slow service-mode reads)", children)
+
+    column![card(
+        "MEMORY DUMPS",
+        vec![
+            row![dump].into(),
+            scrollable(column(log_lines).spacing(2))
+                .height(Length::Fill)
+                .into(),
+        ],
+    )]
+    .height(Length::Fill)
+    .into()
 }
 
-fn view(state: &State) -> Element<'_, Message> {
-    let mut page = column![text("Nikon Service Tool").size(22)].spacing(10);
-
-    // Camera selector row.
-    let choices: Vec<CameraChoice> = state
-        .devices
-        .iter()
-        .map(|device| CameraChoice {
-            bus: device.bus,
-            address: device.address,
-            label: device.choice_label(),
-        })
-        .collect();
-    let selected_choice = state.selected.as_ref().and_then(|key| {
-        choices
-            .iter()
-            .find(|choice| (choice.bus, choice.address) == *key)
-            .cloned()
-    });
-    let selector: Element<'static, Message> = if choices.is_empty() {
-        text("No bodies detected — press Refresh.").into()
-    } else {
-        pick_list(choices, selected_choice, Message::BodyPicked).into()
+fn empty_main(state: &State) -> Element<'static, Message> {
+    let (title, subtitle) = match &state.busy {
+        Some(kind) => (kind.label().to_owned(), String::new()),
+        None => (
+            "No camera selected".to_owned(),
+            "Connect a body over USB and press Refresh.".to_owned(),
+        ),
     };
-    page = page.push(
-        iced::widget::Row::new()
-            .spacing(8)
-            .push(text("Camera:").size(16))
-            .push(selector)
-            .push(button("Refresh").on_press(Message::Refresh)),
-    );
+    container(
+        column![
+            text(title).size(20).color(palette::MUTED),
+            text(subtitle).size(13).color(palette::MUTED),
+        ]
+        .spacing(8)
+        .align_x(iced::Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(alignment::Horizontal::Center)
+    .align_y(alignment::Vertical::Center)
+    .into()
+}
 
-    if let Some(kind) = &state.busy {
-        let label = match kind {
-            BusyKind::Refresh => "Refreshing device list…",
-            BusyKind::Counters => "Reading counters…",
-            BusyKind::Dump => "Dumping memory regions…",
+fn main_pane(state: &State) -> Element<'_, Message> {
+    let mut content = column![].spacing(16);
+
+    if let Some(device) = state
+        .selected
+        .and_then(|key| state.devices.iter().find(|d| d.key() == key))
+    {
+        content = content.push(header(device));
+        content = content.push(tabs(state));
+        content = match state.tab {
+            Tab::Identity => content.push(identity_tab(device)),
+            Tab::Counters => content.push(counters_tab(state, device)),
+            Tab::Memory => content.push(memory_tab(state)),
         };
-        page = page.push(text(label).color(Color::from_rgb(0.6, 0.8, 1.0)));
+    } else {
+        content = content.push(empty_main(state));
     }
 
     for error in &state.errors {
-        page = page.push(text(error.clone()).color(Color::from_rgb(0.9, 0.3, 0.3)));
+        content = content.push(callout(error, palette::DANGER));
     }
 
-    if let Some(device) = selected_device(state) {
-        page = page.push(tabs_row(state));
-        let tab_content = match state.tab {
-            Tab::Identity => identity_section(&device),
-            Tab::Counters => counters_tab(state, &device),
-            Tab::Memory => memory_tab(state, &device),
-        };
-        page = page.push(tab_content);
-    } else if !state.busy.is_some() {
-        page = page.push(text("Select a camera above to see its functions."));
-    }
+    container(content)
+        .padding(20)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
 
-    container(page).padding(12).into()
+fn view(state: &State) -> Element<'_, Message> {
+    row![sidebar(state), main_pane(state)]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+fn theme(_state: &State) -> Theme {
+    Theme::custom(
+        "Nikon Dark",
+        iced::theme::Palette {
+            background: palette::BACKGROUND,
+            text: palette::TEXT,
+            primary: palette::ACCENT,
+            success: palette::SUCCESS,
+            warning: palette::WARNING,
+            danger: palette::DANGER,
+        },
+    )
 }
 
 fn main() -> iced::Result {
-    iced::run(update, view)
+    iced::application(|| (State::default(), run_info()), update, view)
+        .title("Nikon Service Tool")
+        .window_size((1180.0, 760.0))
+        .theme(theme)
+        .run()
 }
 
 #[cfg(test)]
@@ -595,10 +1082,12 @@ mod tests {
         let device = &devices[0];
         assert_eq!(device.bus, 1);
         assert_eq!(device.address, 2);
-        assert_eq!(device.bus_line, "bus 1 device 2 pid 0x1111");
+        assert_eq!(device.pid.as_deref(), Some("0x1111"));
         assert_eq!(device.model.as_deref(), Some("CAM-A"));
         assert_eq!(device.version.as_deref(), Some("V1.00"));
         assert_eq!(device.serial.as_deref(), Some("7420218"));
+        assert_eq!(device.profile_model.as_deref(), Some("CAM-A"));
+        assert_eq!(device.profile_firmware.as_deref(), Some("1"));
         assert!(device.match_seen);
         assert!(!device.match_exact);
         assert!(device.counters.is_empty());
@@ -639,5 +1128,14 @@ mod tests {
         let (devices, errors) = parse_devices(&lines);
         assert_eq!(devices.len(), 1);
         assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn group_digits_inserts_separators() {
+        assert_eq!(group_digits("36668"), "36,668");
+        assert_eq!(group_digits("10435"), "10,435");
+        assert_eq!(group_digits("999"), "999");
+        assert_eq!(group_digits("131c0a00"), "131c0a00");
+        assert_eq!(group_digits("unavailable"), "unavailable");
     }
 }
