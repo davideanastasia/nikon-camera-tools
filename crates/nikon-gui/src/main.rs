@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use iced::widget::{button, column, container, text};
+use iced::widget::{button, column, container, pick_list, text};
 use iced::{Color, Element, Task};
 use nikon_app::{App, Command};
 use nikon_models::ProfileRegistry;
@@ -10,19 +10,55 @@ use nikon_models::ProfileRegistry;
 /// Every command with a GUI counterpart. The parity test below fails CI
 /// if a `nikon_app::Command` variant has no entry here.
 #[cfg_attr(not(test), allow(dead_code))]
-const GUI_COMMANDS: &[Command] = &[Command::Info, Command::DumpAll { out: None }];
+const GUI_COMMANDS: &[Command] = &[
+    Command::Info,
+    Command::Status {
+        bus: None,
+        device: None,
+    },
+    Command::DumpAll { out: None },
+];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Identity,
+    Counters,
+    Memory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BusyKind {
+    Refresh,
+    Counters,
+    Dump,
+}
 
 #[derive(Debug, Clone)]
 enum Message {
     Refresh,
-    DumpAll,
-    /// Blocking command finished (success carries the raw output lines).
+    BodyPicked(CameraChoice),
+    TabPicked(Tab),
+    /// Fast device report finished (identity + profile match).
     Loaded(Result<Vec<String>, String>),
+    /// Slow per-body status read requested.
+    ReadCounters,
+    /// Slow per-body status read finished.
+    StatusLoaded {
+        bus: u8,
+        address: u8,
+        result: Result<Vec<String>, String>,
+    },
+    DumpAll,
+    /// Slow memory dump finished.
+    DumpLoaded(Result<Vec<String>, String>),
 }
 
 /// One connected body, parsed from `nikon-app::info` output.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct DeviceView {
+    bus: u8,
+    address: u8,
     /// USB location line, e.g. `bus 1 device 1 pid 0x1111`.
     bus_line: String,
     model: Option<String>,
@@ -34,15 +70,47 @@ struct DeviceView {
     warnings: Vec<String>,
     counters: Vec<(String, String)>,
     stamps: Vec<(String, String)>,
-    /// Lines that belong to no known group (forward compatibility).
-    other: Vec<String>,
+}
+
+impl DeviceView {
+    fn key(&self) -> (u8, u8) {
+        (self.bus, self.address)
+    }
+
+    /// Picker label: model when known, bus line otherwise.
+    fn choice_label(&self) -> String {
+        let id = format!("bus {} device {}", self.bus, self.address);
+        match &self.model {
+            Some(model) => format!("{model} ({id})"),
+            None => id,
+        }
+    }
+}
+
+/// Pick-list entry for the camera selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CameraChoice {
+    bus: u8,
+    address: u8,
+    label: String,
+}
+
+impl std::fmt::Display for CameraChoice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.label)
+    }
 }
 
 #[derive(Debug, Default)]
 struct State {
     devices: Vec<DeviceView>,
     errors: Vec<String>,
-    busy: bool,
+    /// Selected body as (bus, device address); persists across refreshes.
+    selected: Option<(u8, u8)>,
+    tab: Tab,
+    busy: Option<BusyKind>,
+    status_error: Option<String>,
+    dump_output: Vec<String>,
 }
 
 fn load_app() -> Result<App, String> {
@@ -51,14 +119,54 @@ fn load_app() -> Result<App, String> {
         .map_err(|error| error.to_string())
 }
 
-/// Runs a blocking command on a worker thread so the UI never freezes.
-/// (USB sessions can stall for seconds; the GUI must stay responsive.)
-fn run_blocking(command: Command) -> Task<Message> {
+/// Blocking work runs inside `Task::perform` (worker thread), never on the
+/// UI thread: USB sessions can stall for seconds and the UI must stay alive.
+fn run_info() -> Task<Message> {
     Task::perform(
         async move {
             match load_app() {
-                Ok(app) => Message::Loaded(app.execute(command).map_err(|error| error.to_string())),
+                Ok(app) => Message::Loaded(app.execute(Command::Info).map_err(|e| e.to_string())),
                 Err(error) => Message::Loaded(Err(format!("failed to load profiles: {error}"))),
+            }
+        },
+        |message| message,
+    )
+}
+
+fn run_status(bus: u8, address: u8) -> Task<Message> {
+    Task::perform(
+        async move {
+            match load_app() {
+                Ok(app) => Message::StatusLoaded {
+                    bus,
+                    address,
+                    result: app
+                        .execute(Command::Status {
+                            bus: Some(bus),
+                            device: Some(address),
+                        })
+                        .map_err(|e| e.to_string()),
+                },
+                Err(error) => Message::StatusLoaded {
+                    bus,
+                    address,
+                    result: Err(format!("failed to load profiles: {error}")),
+                },
+            }
+        },
+        |message| message,
+    )
+}
+
+fn run_dump() -> Task<Message> {
+    Task::perform(
+        async move {
+            match load_app() {
+                Ok(app) => Message::DumpLoaded(
+                    app.execute(Command::DumpAll { out: None })
+                        .map_err(|e| e.to_string()),
+                ),
+                Err(error) => Message::DumpLoaded(Err(format!("failed to load profiles: {error}"))),
             }
         },
         |message| message,
@@ -87,10 +195,15 @@ fn parse_devices(lines: &[String]) -> (Vec<DeviceView>, Vec<String>) {
                 if let Some(device) = current.take() {
                     devices.push(device);
                 }
-                current = Some(DeviceView {
+                let mut device = DeviceView {
                     bus_line: body.to_owned(),
                     ..DeviceView::default()
-                });
+                };
+                // bus_line: `bus <b> device <a> pid 0x…`
+                let mut parts = body.split_whitespace();
+                device.bus = parts.nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                device.address = parts.nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                current = Some(device);
             }
             // Top-level `profile <model> ... pids [...]` lines end a device block.
             _ if !indented && body.starts_with("profile ") && body.contains(" pids ") => {
@@ -126,23 +239,10 @@ fn parse_devices(lines: &[String]) -> (Vec<DeviceView>, Vec<String>) {
                     device.profile_line = Some(body.to_owned());
                     device.match_seen = true;
                     device.match_exact = body.contains("match Exact");
-                } else if body.starts_with("match ") {
-                    device.match_seen = true;
-                    device.match_exact = body.contains("Exact");
-                } else if body.starts_with("shutter count:") || body.starts_with("error events:") {
-                    device
-                        .counters
-                        .push(parse_pair(body.trim_start()).expect("split after prefix"));
-                } else if body.starts_with("event stamp:") || body.starts_with("timestamp:") {
-                    device
-                        .stamps
-                        .push(parse_pair(body.trim_start()).expect("split after prefix"));
                 } else if body.starts_with("warning:") {
                     device
                         .warnings
                         .push(body.trim_start_matches("warning:").trim().to_owned());
-                } else {
-                    device.other.push(body.to_owned());
                 }
             }
         }
@@ -151,6 +251,27 @@ fn parse_devices(lines: &[String]) -> (Vec<DeviceView>, Vec<String>) {
         devices.push(device);
     }
     (devices, errors)
+}
+
+/// Counters and stamps parsed from a `status` run.
+type ParsedStatus = (Vec<(String, String)>, Vec<(String, String)>);
+
+fn parse_status_lines(lines: &[String]) -> ParsedStatus {
+    let mut counters = Vec::new();
+    let mut stamps = Vec::new();
+    for line in lines {
+        let body = line.trim_start();
+        if (body.starts_with("shutter count:") || body.starts_with("error events:"))
+            && let Some(pair) = parse_pair(body)
+        {
+            counters.push(pair);
+        } else if (body.starts_with("event stamp:") || body.starts_with("timestamp:"))
+            && let Some(pair) = parse_pair(body)
+        {
+            stamps.push(pair);
+        }
+    }
+    (counters, stamps)
 }
 
 fn labelled(label: &str, value: &str) -> Element<'static, Message> {
@@ -179,16 +300,16 @@ fn section(
         .into()
 }
 
-fn device_view(device: &DeviceView) -> Element<'static, Message> {
-    let mut identity = vec![text(device.bus_line.clone()).into()];
+fn identity_section(device: &DeviceView) -> Element<'static, Message> {
+    let mut children: Vec<Element<'static, Message>> = vec![text(device.bus_line.clone()).into()];
     if let Some(model) = &device.model {
-        identity.push(labelled("model", model));
+        children.push(labelled("model", model));
     }
     if let Some(version) = &device.version {
-        identity.push(labelled("firmware", version));
+        children.push(labelled("firmware", version));
     }
     if let Some(serial) = &device.serial {
-        identity.push(labelled("serial", serial));
+        children.push(labelled("serial", serial));
     }
     let match_line = match (device.match_seen, device.match_exact) {
         (true, true) => Some(labelled("profile match", "Exact")),
@@ -196,72 +317,41 @@ fn device_view(device: &DeviceView) -> Element<'static, Message> {
         (false, _) => None,
     };
     if let Some(line) = match_line {
-        identity.push(line);
+        children.push(line);
     }
     for warning in &device.warnings {
-        identity.push(
+        children.push(
             text(format!("warning: {warning}"))
                 .color(Color::from_rgb(0.9, 0.7, 0.2))
                 .into(),
         );
     }
-
-    let mut counters: Vec<Element<'static, Message>> = device
-        .counters
-        .iter()
-        .map(|(key, value)| labelled(key, value))
-        .collect();
-    if counters.is_empty() {
-        counters.push(text("no counters reported for this body").into());
-    }
-    let mut stamps: Vec<Element<'static, Message>> = device
-        .stamps
-        .iter()
-        .map(|(key, value)| labelled(key, value))
-        .collect();
-    if stamps.is_empty() {
-        stamps.push(text("no stamps reported for this body").into());
-    }
-    let others: Vec<Element<'static, Message>> = device
-        .other
-        .iter()
-        .map(|line| text(line.clone()).into())
-        .collect();
-
-    let mut page = column![section("Identity", identity)].spacing(8);
-    page = page.push(section("Counters", counters));
-    if !device.stamps.is_empty() {
-        page = page.push(section("Stamps", stamps));
-    }
-    if !others.is_empty() {
-        page = page.push(section("Other", others));
-    }
-    page.into()
+    section("Identity", children)
 }
 
 fn update(state: &mut State, message: Message) -> Task<Message> {
     match message {
         Message::Refresh => {
-            if state.busy {
+            if state.busy.is_some() {
                 return Task::none();
             }
-            state.busy = true;
+            state.busy = Some(BusyKind::Refresh);
             state.errors.clear();
-            run_blocking(Command::Info)
-        }
-        Message::DumpAll => {
-            if state.busy {
-                return Task::none();
-            }
-            state.busy = true;
-            state.errors.clear();
-            run_blocking(Command::DumpAll { out: None })
+            run_info()
         }
         Message::Loaded(result) => {
-            state.busy = false;
+            state.busy = None;
             match result {
                 Ok(lines) => {
                     let (devices, errors) = parse_devices(&lines);
+                    // Keep the selection when the body is still present.
+                    let still_present = state
+                        .selected
+                        .as_ref()
+                        .is_some_and(|key| devices.iter().any(|d| d.key() == *key));
+                    if !still_present {
+                        state.selected = devices.first().map(|device| device.key());
+                    }
                     state.devices = devices;
                     state.errors = errors;
                 }
@@ -272,30 +362,192 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::BodyPicked(choice) => {
+            state.selected = Some((choice.bus, choice.address));
+            state.status_error = None;
+            Task::none()
+        }
+        Message::TabPicked(tab) => {
+            state.tab = tab;
+            Task::none()
+        }
+        Message::ReadCounters => {
+            if state.busy.is_some() {
+                return Task::none();
+            }
+            let Some((bus, address)) = state.selected else {
+                return Task::none();
+            };
+            state.busy = Some(BusyKind::Counters);
+            state.status_error = None;
+            run_status(bus, address)
+        }
+        Message::StatusLoaded {
+            bus,
+            address,
+            result,
+        } => {
+            state.busy = None;
+            if let Some(device) = state
+                .devices
+                .iter_mut()
+                .find(|device| device.key() == (bus, address))
+            {
+                match result {
+                    Ok(lines) => {
+                        let (counters, stamps) = parse_status_lines(&lines);
+                        device.counters = counters;
+                        device.stamps = stamps;
+                    }
+                    Err(error) => {
+                        state.status_error = Some(error);
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::DumpAll => {
+            if state.busy.is_some() {
+                return Task::none();
+            }
+            state.busy = Some(BusyKind::Dump);
+            run_dump()
+        }
+        Message::DumpLoaded(result) => {
+            state.busy = None;
+            state.tab = Tab::Memory;
+            match result {
+                Ok(lines) => state.dump_output = lines,
+                Err(error) => state.errors = vec![error],
+            }
+            Task::none()
+        }
     }
 }
 
+fn selected_device(state: &State) -> Option<DeviceView> {
+    let key = state.selected?;
+    state.devices.iter().find(|d| d.key() == key).cloned()
+}
+
+fn tabs_row(state: &State) -> Element<'static, Message> {
+    let mut row = iced::widget::Row::new().spacing(4);
+    for (tab, label) in [
+        (Tab::Identity, "Identity"),
+        (Tab::Counters, "Counters"),
+        (Tab::Memory, "Memory"),
+    ] {
+        let marker = if state.tab == tab { "▸ " } else { "" };
+        row = row.push(button(text(format!("{marker}{label}"))).on_press(Message::TabPicked(tab)));
+    }
+    row.into()
+}
+
+fn counters_tab(state: &State, device: &DeviceView) -> Element<'static, Message> {
+    let mut children: Vec<Element<'static, Message>> = vec![
+        button("Read counters")
+            .on_press(Message::ReadCounters)
+            .into(),
+    ];
+    if state.busy == Some(BusyKind::Counters) {
+        children.push(text("Reading counters…").into());
+    }
+    if let Some(error) = &state.status_error {
+        children.push(
+            text(error.clone())
+                .color(Color::from_rgb(0.9, 0.3, 0.3))
+                .into(),
+        );
+    }
+    if device.counters.is_empty() {
+        children.push(text("not read yet — press Read counters").into());
+    } else {
+        for (key, value) in &device.counters {
+            children.push(labelled(key, value));
+        }
+    }
+    if !device.stamps.is_empty() {
+        for (key, value) in &device.stamps {
+            children.push(labelled(key, value));
+        }
+    }
+    section("Diagnostics (slow service-mode reads)", children)
+}
+
+fn memory_tab(state: &State, device: &DeviceView) -> Element<'static, Message> {
+    let mut children: Vec<Element<'static, Message>> =
+        vec![button("Dump regions").on_press(Message::DumpAll).into()];
+    if state.busy == Some(BusyKind::Dump) {
+        children.push(text("Dumping…").into());
+    }
+    if state.dump_output.is_empty() {
+        children.push(text("no dump run yet in this session").into());
+    } else {
+        for line in &state.dump_output {
+            children.push(text(line.clone()).into());
+        }
+    }
+    let _ = device;
+    section("Memory dumps (slow service-mode reads)", children)
+}
+
 fn view(state: &State) -> Element<'_, Message> {
-    let mut page = column![
-        text("Nikon Service Tool").size(22),
-        button("Refresh").on_press(Message::Refresh),
-        button("Dump All").on_press(Message::DumpAll),
-    ]
-    .spacing(10);
+    let mut page = column![text("Nikon Service Tool").size(22)].spacing(10);
 
-    if state.busy {
-        page = page.push(text("Scanning… (USB reads can take a few seconds)"));
+    // Camera selector row.
+    let choices: Vec<CameraChoice> = state
+        .devices
+        .iter()
+        .map(|device| CameraChoice {
+            bus: device.bus,
+            address: device.address,
+            label: device.choice_label(),
+        })
+        .collect();
+    let selected_choice = state.selected.as_ref().and_then(|key| {
+        choices
+            .iter()
+            .find(|choice| (choice.bus, choice.address) == *key)
+            .cloned()
+    });
+    let selector: Element<'static, Message> = if choices.is_empty() {
+        text("No bodies detected — press Refresh.").into()
+    } else {
+        pick_list(choices, selected_choice, Message::BodyPicked).into()
+    };
+    page = page.push(
+        iced::widget::Row::new()
+            .spacing(8)
+            .push(text("Camera:").size(16))
+            .push(selector)
+            .push(button("Refresh").on_press(Message::Refresh)),
+    );
+
+    if let Some(kind) = &state.busy {
+        let label = match kind {
+            BusyKind::Refresh => "Refreshing device list…",
+            BusyKind::Counters => "Reading counters…",
+            BusyKind::Dump => "Dumping memory regions…",
+        };
+        page = page.push(text(label).color(Color::from_rgb(0.6, 0.8, 1.0)));
     }
 
-    for device in &state.devices {
-        page = page.push(device_view(device));
-    }
     for error in &state.errors {
         page = page.push(text(error.clone()).color(Color::from_rgb(0.9, 0.3, 0.3)));
     }
-    if !state.busy && state.devices.is_empty() && state.errors.is_empty() {
-        page = page.push(text("Press Refresh to scan for connected bodies."));
+
+    if let Some(device) = selected_device(state) {
+        page = page.push(tabs_row(state));
+        let tab_content = match state.tab {
+            Tab::Identity => identity_section(&device),
+            Tab::Counters => counters_tab(state, &device),
+            Tab::Memory => memory_tab(state, &device),
+        };
+        page = page.push(tab_content);
+    } else if !state.busy.is_some() {
+        page = page.push(text("Select a camera above to see its functions."));
     }
+
     container(page).padding(12).into()
 }
 
@@ -325,49 +577,56 @@ mod tests {
 
     fn sample_lines() -> Vec<String> {
         vec![
-            "bus 1 device 1 pid 0x1111".to_owned(),
+            "bus 1 device 2 pid 0x1111".to_owned(),
             "  device model=\"CAM-A\" version=\"V1.00\" serial=\"7420218\"".to_owned(),
             "  profile CAM-A firmware 1.00 match PidOnly writes_allowed=false".to_owned(),
             "  warning: reported firmware \"V1.00\" does not match profile firmware \"1.00\""
                 .to_owned(),
-            "  shutter count: 36668".to_owned(),
-            "  error events: 0".to_owned(),
-            "  event stamp: 00000000".to_owned(),
             "profile CAM-A firmware 1.00 pids [4369]".to_owned(),
             "profile CAM-B firmware 2.00 pids [4394]".to_owned(),
         ]
     }
 
     #[test]
-    fn parse_devices_groups_indented_lines() {
+    fn parse_devices_extracts_bus_address_and_identity() {
         let (devices, errors) = parse_devices(&sample_lines());
         assert_eq!(devices.len(), 1, "devices: {devices:?}");
         assert_eq!(errors.len(), 0, "errors: {errors:?}");
         let device = &devices[0];
-        assert_eq!(device.bus_line, "bus 1 device 1 pid 0x1111");
+        assert_eq!(device.bus, 1);
+        assert_eq!(device.address, 2);
+        assert_eq!(device.bus_line, "bus 1 device 2 pid 0x1111");
         assert_eq!(device.model.as_deref(), Some("CAM-A"));
         assert_eq!(device.version.as_deref(), Some("V1.00"));
         assert_eq!(device.serial.as_deref(), Some("7420218"));
         assert!(device.match_seen);
         assert!(!device.match_exact);
+        assert!(device.counters.is_empty());
+        assert!(device.stamps.is_empty());
+    }
+
+    #[test]
+    fn parse_status_lines_splits_counters_and_stamps() {
+        let lines = [
+            "shutter count: 36668".to_owned(),
+            "error events: 0".to_owned(),
+            "event stamp: 00000000".to_owned(),
+            "timestamp: 131c0a00".to_owned(),
+        ];
+        let (counters, stamps) = parse_status_lines(&lines);
         assert_eq!(
-            device.profile_line.as_deref(),
-            Some("profile CAM-A firmware 1.00 match PidOnly writes_allowed=false")
-        );
-        assert_eq!(
-            device.warnings,
-            ["reported firmware \"V1.00\" does not match profile firmware \"1.00\""]
-        );
-        assert_eq!(
-            device.counters,
+            counters,
             [
                 ("shutter count".to_owned(), "36668".to_owned()),
                 ("error events".to_owned(), "0".to_owned())
             ]
         );
         assert_eq!(
-            device.stamps,
-            [("event stamp".to_owned(), "00000000".to_owned())]
+            stamps,
+            [
+                ("event stamp".to_owned(), "00000000".to_owned()),
+                ("timestamp".to_owned(), "131c0a00".to_owned())
+            ]
         );
     }
 

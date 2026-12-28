@@ -11,7 +11,18 @@ use nikon_service::{ServiceError, ServiceSession};
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand, strum::EnumIter)]
 pub enum Command {
+    /// Fast device report: enumeration + DeviceInfo + profile match only.
+    /// No service mode, no slow reads.
     Info,
+    /// Slow diagnostic read: enters service mode and reads the EEPROM
+    /// status fields the profile defines (shutter count, error events,
+    /// stamps) for one connected body. Defaults to the first body.
+    Status {
+        #[arg(long)]
+        bus: Option<u8>,
+        #[arg(long)]
+        device: Option<u8>,
+    },
     /// Dump all profile memory regions to `out` (default: `backups/<model>_<serial>/<timestamp>/`).
     DumpAll {
         #[arg(long)]
@@ -35,6 +46,10 @@ pub enum AppError {
     NotImplemented(String),
     #[error("no profile matches the connected body")]
     NoProfile,
+    #[error("no connected body matches the requested bus/device")]
+    DeviceNotFound,
+    #[error("the body's profile defines no EEPROM status fields")]
+    NoStatusFields,
     #[error("io error: {0}")]
     Io(String),
 }
@@ -79,66 +94,6 @@ impl App {
         let info = DeviceInfo::parse(&response.data).ok()?;
         let _ = session.close();
         Some(info)
-    }
-
-    fn probe_shutter_count(device: nikon_ptp_usb::DeviceDescriptor, address: u32) -> Option<u32> {
-        let transport = nikon_ptp_usb::PtpSession::open(device).ok()?;
-        let mut session = ServiceSession::new(transport);
-        session.enter_service().ok()?;
-        // Always exit service, even when the read fails: dropping the session
-        // without exiting can leave the body in service mode.
-        let count = match session.read_shutter_count(address, false) {
-            Ok(count) => count,
-            Err(_) => {
-                let _ = session.exit_service();
-                return None;
-            }
-        };
-        let _ = session.exit_service();
-        Some(count)
-    }
-
-    /// Read the profile's extra EEPROM status fields (error-event counter,
-    /// rolling event stamp, obfuscated timestamp) in one service session.
-    fn probe_status_fields(
-        device: nikon_ptp_usb::DeviceDescriptor,
-        profile: &ModelProfile,
-    ) -> Option<Vec<String>> {
-        if profile.error_event_count_address.is_none()
-            && profile.event_stamp_range.is_none()
-            && profile.timestamp_range.is_none()
-        {
-            return None;
-        }
-        let transport = nikon_ptp_usb::PtpSession::open(device).ok()?;
-        let mut session = ServiceSession::new(transport);
-        session.enter_service().ok()?;
-        let mut lines = Vec::new();
-        if let Some(address) = profile.error_event_count_address {
-            match session.read_eeprom_u8(address, false) {
-                Ok(count) => lines.push(format!("error events: {count}")),
-                Err(_) => lines.push("error events: unavailable".to_owned()),
-            }
-        }
-        for (label, range) in [
-            ("event stamp", profile.event_stamp_range),
-            ("timestamp", profile.timestamp_range),
-        ] {
-            if let Some((start, end)) = range {
-                match session.read_eeprom_range(start, end, false) {
-                    Ok(data) => lines.push(format!(
-                        "{label}: {}",
-                        data.iter()
-                            .map(|byte| format!("{byte:02x}"))
-                            .collect::<String>()
-                    )),
-                    Err(_) => lines.push(format!("{label}: unavailable")),
-                }
-            }
-        }
-        // Always exit service, even when reads failed (see probe_shutter_count).
-        let _ = session.exit_service();
-        Some(lines)
     }
 
     pub fn info(&self) -> Result<Vec<String>, AppError> {
@@ -186,17 +141,6 @@ impl App {
                         }
                         lines.push(format!("  warning: {warning}"));
                     }
-                    if let Some(address) = matched.profile.shutter_count_address {
-                        match Self::probe_shutter_count(device, address) {
-                            Some(count) => lines.push(format!("  shutter count: {count}")),
-                            None => lines.push("  warning: shutter count unavailable".to_owned()),
-                        }
-                    }
-                    if let Some(lines_to_add) = Self::probe_status_fields(device, matched.profile) {
-                        for line in lines_to_add {
-                            lines.push(format!("  {line}"));
-                        }
-                    }
                 }
                 Err(AppError::NoProfile) => {
                     lines.push("  warning: no profile matches this product ID".to_owned());
@@ -216,8 +160,74 @@ impl App {
     pub fn execute(&self, command: Command) -> Result<Vec<String>, AppError> {
         match command {
             Command::Info => self.info(),
+            Command::Status { bus, device } => self.status(bus, device),
             Command::DumpAll { out } => self.dump_all(out),
         }
+    }
+
+    /// Slow diagnostic read for one connected body: enters service mode once
+    /// and reads every EEPROM status field the matched profile defines.
+    /// `bus`/`device` select the body; `None`/`None` picks the first one.
+    pub fn status(&self, bus: Option<u8>, address: Option<u8>) -> Result<Vec<String>, AppError> {
+        let device = nikon_ptp_usb::list_devices()?
+            .into_iter()
+            .find(|candidate| {
+                bus.is_none_or(|bus| candidate.bus == bus)
+                    && address.is_none_or(|address| candidate.address == address)
+            })
+            .ok_or(AppError::DeviceNotFound)?;
+        let identity = Self::probe_device_info(device);
+        let (model, firmware) = match &identity {
+            Some(info) => (
+                Some(info.model.as_str()),
+                Some(info.device_version.as_str()),
+            ),
+            None => (None, None),
+        };
+        let matched = self.select_profile(device.product_id, model, firmware)?;
+        let profile = matched.profile;
+        let has_fields = profile.shutter_count_address.is_some()
+            || profile.error_event_count_address.is_some()
+            || profile.event_stamp_range.is_some()
+            || profile.timestamp_range.is_some();
+        if !has_fields {
+            return Err(AppError::NoStatusFields);
+        }
+
+        let transport = nikon_ptp_usb::PtpSession::open(device)?;
+        let mut session = ServiceSession::new(transport);
+        session.enter_service()?;
+        let mut lines = Vec::new();
+        if let Some(address) = profile.shutter_count_address {
+            match session.read_shutter_count(address, false) {
+                Ok(count) => lines.push(format!("shutter count: {count}")),
+                Err(_) => lines.push("shutter count: unavailable".to_owned()),
+            }
+        }
+        if let Some(address) = profile.error_event_count_address {
+            match session.read_eeprom_u8(address, false) {
+                Ok(count) => lines.push(format!("error events: {count}")),
+                Err(_) => lines.push("error events: unavailable".to_owned()),
+            }
+        }
+        for (label, range) in [
+            ("event stamp", profile.event_stamp_range),
+            ("timestamp", profile.timestamp_range),
+        ] {
+            if let Some((start, end)) = range {
+                match session.read_eeprom_range(start, end, false) {
+                    Ok(data) => lines.push(format!(
+                        "{label}: {}",
+                        data.iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>()
+                    )),
+                    Err(_) => lines.push(format!("{label}: unavailable")),
+                }
+            }
+        }
+        let _ = session.exit_service();
+        Ok(lines)
     }
 
     /// Read-only dump of every region in the matched profile to disk.
