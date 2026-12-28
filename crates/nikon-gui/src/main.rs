@@ -709,7 +709,7 @@ fn sidebar(state: &State) -> Element<'_, Message> {
         })
         .color(palette::ON_ACCENT),
     )
-    .padding([8, 0])
+    .padding([8, 16])
     .width(Length::Fill)
     .style(primary_button_style)
     .on_press_maybe((state.busy.is_none()).then_some(Message::Refresh));
