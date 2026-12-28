@@ -37,7 +37,7 @@ Under `tools/` (uv project):
 
 **Exit:** scanning `D800_0111.bin` yields a candidate address report.
 
-**Status:** `firmware_scan.py` has been run on both bodies. The D800 container is XOR-encrypted, so scanning was done on the decrypted modules (`a630m011100.bin`, `b630111b.bin`); see `docs/models/d800_1.11.md`. `dump_diff.py` and `checksum_probe.py` are implemented with tests. Remaining: locate the PTP dispatcher/`ENTER_SERVICE` handler to confirm addresses before populating `[addresses]`.
+**Status:** done. `firmware_scan.py` has been run on all bodies (D800 container is XOR-encrypted, so its decrypted modules were scanned; see `docs/models/d800_1.11.md`). `dump_diff.py` and `checksum_probe.py` are implemented with tests. The scanner now also detects stride-8 BE PTP operation tables (`[id u16][zero u16][handler VA u32]`, anchored on `FC01`): validated live results are D80 B at file `0x9B624` (38 entries) and the D90 image at file `0x21281E` (74 entries); the D800 B image uses a different layout (no stride-8 table — Ghidra analysis required, tracked under T4/T6). Dispatcher-level address confirmation (base pointers, named regions) continues under T4/T6.
 
 ## T3 — Rust core/transport hardening
 

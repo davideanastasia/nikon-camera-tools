@@ -34,6 +34,59 @@ def find_all(haystack: bytes, needle: bytes, limit: int) -> list[int]:
     return offsets
 
 
+def _plausible_entry(data: bytes, offset: int) -> bool:
+    if offset < 0 or offset + 8 > len(data):
+        return False
+    opcode, zero, handler = struct.unpack_from(">HHI", data, offset)
+    if zero != 0 or not (0x40000 <= handler < 0x800000):
+        return False
+    return (
+        0x1000 <= opcode <= 0x1100
+        or 0x9000 <= opcode <= 0x9900
+        or 0xF000 <= opcode <= 0xFEFF
+    )
+
+
+def find_ptp_tables(data: bytes, min_entries: int = 8) -> list[dict[str, Any]]:
+    """Locate stride-8 BE PTP operation tables: [id u16][zero u16][handler VA u32].
+
+    Anchored on ENTER_SERVICE (0xFC01) entries; walks both directions while
+    entries stay plausible. Returns tables with at least `min_entries`.
+    """
+    tables = []
+    seen_starts = set()
+    anchor = struct.pack(">H", 0xFC01)
+    start = 0
+    while True:
+        index = data.find(anchor, start)
+        if index < 0:
+            break
+        start = index + 1
+        if not _plausible_entry(data, index):
+            continue
+        table_start = index
+        while _plausible_entry(data, table_start - 8):
+            table_start -= 8
+        if table_start in seen_starts:
+            continue
+        seen_starts.add(table_start)
+        entries = []
+        offset = table_start
+        while _plausible_entry(data, offset):
+            opcode, _zero, handler = struct.unpack_from(">HHI", data, offset)
+            entries.append({"id": f"0x{opcode:04x}", "handler": f"0x{handler:x}"})
+            offset += 8
+        if len(entries) >= min_entries:
+            tables.append(
+                {
+                    "offset": f"0x{table_start:x}",
+                    "entry_count": len(entries),
+                    "entries": entries,
+                }
+            )
+    return tables
+
+
 def scan(path: Path, opcodes: dict[str, int], limit: int = 5) -> dict[str, Any]:
     data = path.read_bytes()
     header = data[:256].decode("ascii", errors="ignore")
@@ -57,6 +110,7 @@ def scan(path: Path, opcodes: dict[str, int], limit: int = 5) -> dict[str, Any]:
         "model_candidates": sorted(set(re.findall(r"\bD[0-9]{2,3}[A-Z]?\b", header))),
         "version_strings": versions,
         "opcode_offsets": opcode_offsets,
+        "ptp_tables": find_ptp_tables(data),
     }
 
 
