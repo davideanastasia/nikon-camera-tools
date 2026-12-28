@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use iced::widget::{button, column, container, text};
-use iced::{Color, Element};
+use iced::{Color, Element, Task};
 use nikon_app::{App, Command};
 use nikon_models::ProfileRegistry;
 
@@ -16,6 +16,8 @@ const GUI_COMMANDS: &[Command] = &[Command::Info, Command::DumpAll { out: None }
 enum Message {
     Refresh,
     DumpAll,
+    /// Blocking command finished (success carries the raw output lines).
+    Loaded(Result<Vec<String>, String>),
 }
 
 /// One connected body, parsed from `nikon-app::info` output.
@@ -40,12 +42,27 @@ struct DeviceView {
 struct State {
     devices: Vec<DeviceView>,
     errors: Vec<String>,
+    busy: bool,
 }
 
 fn load_app() -> Result<App, String> {
     ProfileRegistry::load_dir(Path::new("profiles"))
         .map(App::new)
         .map_err(|error| error.to_string())
+}
+
+/// Runs a blocking command on a worker thread so the UI never freezes.
+/// (USB sessions can stall for seconds; the GUI must stay responsive.)
+fn run_blocking(command: Command) -> Task<Message> {
+    Task::perform(
+        async move {
+            match load_app() {
+                Ok(app) => Message::Loaded(app.execute(command).map_err(|error| error.to_string())),
+                Err(error) => Message::Loaded(Err(format!("failed to load profiles: {error}"))),
+            }
+        },
+        |message| message,
+    )
 }
 
 /// Turns a raw `info` line into a labelled `key: value` counter/stamp pair.
@@ -75,6 +92,7 @@ fn parse_devices(lines: &[String]) -> (Vec<DeviceView>, Vec<String>) {
                     ..DeviceView::default()
                 });
             }
+            // Top-level `profile <model> ... pids [...]` lines end a device block.
             _ if !indented && body.starts_with("profile ") && body.contains(" pids ") => {
                 if let Some(device) = current.take() {
                     devices.push(device);
@@ -221,26 +239,38 @@ fn device_view(device: &DeviceView) -> Element<'static, Message> {
     page.into()
 }
 
-fn update(state: &mut State, message: Message) {
-    let command = match message {
-        Message::Refresh => Command::Info,
-        Message::DumpAll => Command::DumpAll { out: None },
-    };
-    match load_app() {
-        Ok(app) => match app.execute(command) {
-            Ok(lines) => {
-                let (devices, errors) = parse_devices(&lines);
-                state.devices = devices;
-                state.errors = errors;
+fn update(state: &mut State, message: Message) -> Task<Message> {
+    match message {
+        Message::Refresh => {
+            if state.busy {
+                return Task::none();
             }
-            Err(error) => {
-                state.devices.clear();
-                state.errors = vec![error.to_string()];
+            state.busy = true;
+            state.errors.clear();
+            run_blocking(Command::Info)
+        }
+        Message::DumpAll => {
+            if state.busy {
+                return Task::none();
             }
-        },
-        Err(error) => {
-            state.devices.clear();
-            state.errors = vec![format!("failed to load profiles: {error}")];
+            state.busy = true;
+            state.errors.clear();
+            run_blocking(Command::DumpAll { out: None })
+        }
+        Message::Loaded(result) => {
+            state.busy = false;
+            match result {
+                Ok(lines) => {
+                    let (devices, errors) = parse_devices(&lines);
+                    state.devices = devices;
+                    state.errors = errors;
+                }
+                Err(error) => {
+                    state.devices.clear();
+                    state.errors = vec![error];
+                }
+            }
+            Task::none()
         }
     }
 }
@@ -253,13 +283,17 @@ fn view(state: &State) -> Element<'_, Message> {
     ]
     .spacing(10);
 
+    if state.busy {
+        page = page.push(text("Scanning… (USB reads can take a few seconds)"));
+    }
+
     for device in &state.devices {
         page = page.push(device_view(device));
     }
     for error in &state.errors {
         page = page.push(text(error.clone()).color(Color::from_rgb(0.9, 0.3, 0.3)));
     }
-    if state.devices.is_empty() && state.errors.is_empty() {
+    if !state.busy && state.devices.is_empty() && state.errors.is_empty() {
         page = page.push(text("Press Refresh to scan for connected bodies."));
     }
     container(page).padding(12).into()

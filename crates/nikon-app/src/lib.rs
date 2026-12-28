@@ -85,7 +85,15 @@ impl App {
         let transport = nikon_ptp_usb::PtpSession::open(device).ok()?;
         let mut session = ServiceSession::new(transport);
         session.enter_service().ok()?;
-        let count = session.read_shutter_count(address, false).ok()?;
+        // Always exit service, even when the read fails: dropping the session
+        // without exiting can leave the body in service mode.
+        let count = match session.read_shutter_count(address, false) {
+            Ok(count) => count,
+            Err(_) => {
+                let _ = session.exit_service();
+                return None;
+            }
+        };
         let _ = session.exit_service();
         Some(count)
     }
@@ -108,8 +116,8 @@ impl App {
         let mut lines = Vec::new();
         if let Some(address) = profile.error_event_count_address {
             match session.read_eeprom_u8(address, false) {
-                Ok(count) => lines.push(format!("  error events: {count}")),
-                Err(_) => lines.push("  warning: error events unavailable".to_owned()),
+                Ok(count) => lines.push(format!("error events: {count}")),
+                Err(_) => lines.push("error events: unavailable".to_owned()),
             }
         }
         for (label, range) in [
@@ -119,15 +127,16 @@ impl App {
             if let Some((start, end)) = range {
                 match session.read_eeprom_range(start, end, false) {
                     Ok(data) => lines.push(format!(
-                        "  {label}: {}",
+                        "{label}: {}",
                         data.iter()
                             .map(|byte| format!("{byte:02x}"))
                             .collect::<String>()
                     )),
-                    Err(_) => lines.push(format!("  warning: {label} unavailable")),
+                    Err(_) => lines.push(format!("{label}: unavailable")),
                 }
             }
         }
+        // Always exit service, even when reads failed (see probe_shutter_count).
         let _ = session.exit_service();
         Some(lines)
     }
@@ -184,7 +193,9 @@ impl App {
                         }
                     }
                     if let Some(lines_to_add) = Self::probe_status_fields(device, matched.profile) {
-                        lines.extend(lines_to_add);
+                        for line in lines_to_add {
+                            lines.push(format!("  {line}"));
+                        }
                     }
                 }
                 Err(AppError::NoProfile) => {

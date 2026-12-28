@@ -2,6 +2,9 @@ model = "D800"
 firmware = "1.11"
 usb_pids = [0x042A]
 shutter_count_address = 0x74
+error_event_count_address = 0x71
+event_stamp_range = [0x77, 0x77]
+timestamp_range = [0x7E, 0x7E]
 
 [addresses]
 
