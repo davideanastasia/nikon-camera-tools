@@ -67,15 +67,25 @@ impl<T: Transport> ServiceSession<T> {
     /// queued via `FDB2` (data phase) and the result read via `FEB2`.
     /// Addresses are 16-bit; chunks are at most 255 bytes.
     ///
+    /// `packet_header` controls the H8S framing dialect: `true` wraps the
+    /// command bytes in the 12-byte packet header (total length BE u32,
+    /// `0x0200` BE u16, then 6 bytes of zeroes) as required by the older
+    /// (pre-Expeed-2) generation; `false` queues the bare command bytes.
+    ///
     /// **The sub-controller MUST be resumed afterwards** — it handles the
     /// power button/dials/LCD, so a camera left suspended ignores the power
     /// button until battery removal. `resume_sub_controller` is therefore
     /// sent on both success and error paths.
-    pub fn read_eeprom(&mut self, address: u32, length: u32) -> Result<Vec<u8>, ServiceError> {
-        let result = self.read_eeprom_suspended(address, length);
+    pub fn read_eeprom(
+        &mut self,
+        address: u32,
+        length: u32,
+        packet_header: bool,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let result = self.read_eeprom_suspended(address, length, packet_header);
         // Always resume, even when the reads failed: a wedged sub-controller
         // is worse than a failed read.
-        if let Err(resume_error) = self.resume_sub_controller() {
+        if let Err(resume_error) = self.resume_sub_controller(packet_header) {
             return match result {
                 Ok(_) => Err(resume_error),
                 Err(read_error) => Err(read_error),
@@ -84,10 +94,33 @@ impl<T: Transport> ServiceSession<T> {
         result
     }
 
+    fn eeprom_command(&self, address: u32, chunk: u32, packet_header: bool) -> Vec<u8> {
+        let command = vec![
+            0x41,
+            0x55,
+            ((address >> 8) & 0xFF) as u8,
+            (address & 0xFF) as u8,
+            chunk as u8,
+        ];
+        if !packet_header {
+            return command;
+        }
+        // 12-byte H8S packet header: total length (command + header) BE u32,
+        // then 0x0200 BE u16, then 6 bytes zeroed.
+        let total = command.len() as u32 + 12;
+        let mut framed = Vec::with_capacity(total as usize);
+        framed.extend_from_slice(&total.to_be_bytes());
+        framed.extend_from_slice(&0x0200u16.to_be_bytes());
+        framed.extend_from_slice(&[0u8; 6]);
+        framed.extend_from_slice(&command);
+        framed
+    }
+
     fn read_eeprom_suspended(
         &mut self,
         address: u32,
         length: u32,
+        packet_header: bool,
     ) -> Result<Vec<u8>, ServiceError> {
         self.exchange(OP_EEPROM_QUEUE, &[0, 2, 0], &[0x53, 0x53])?;
         self.exchange(OP_EEPROM_RESULT, &[0, 1, 0], &[])?;
@@ -96,13 +129,7 @@ impl<T: Transport> ServiceSession<T> {
         while done < length {
             let chunk = (length - done).min(0xFF);
             let addr = address + done;
-            let packet = [
-                0x41,
-                0x55,
-                ((addr >> 8) & 0xFF) as u8,
-                (addr & 0xFF) as u8,
-                chunk as u8,
-            ];
+            let packet = self.eeprom_command(addr, chunk, packet_header);
             self.exchange(OP_EEPROM_QUEUE, &[0, packet.len() as u32, 0], &packet)?;
             let response = self.exchange(OP_EEPROM_RESULT, &[0, chunk, 0], &[])?;
             data.extend_from_slice(&response.data);
@@ -112,16 +139,31 @@ impl<T: Transport> ServiceSession<T> {
     }
 
     /// Wake the sub-controller after a suspend: queue resume packet
-    /// `0x51 0x51` via `FDB2`, then read the 1-byte result via `FEB2`.
-    pub fn resume_sub_controller(&mut self) -> Result<(), ServiceError> {
-        self.exchange(OP_EEPROM_QUEUE, &[0, 2, 0], &[0x51, 0x51])?;
+    /// `0x51 0x51` via `FDB2` (optionally wrapped in the H8S packet header),
+    /// then read the 1-byte result via `FEB2`.
+    pub fn resume_sub_controller(&mut self, packet_header: bool) -> Result<(), ServiceError> {
+        let mut packet = vec![0x51, 0x51];
+        if packet_header {
+            let total = packet.len() as u32 + 12;
+            let mut framed = Vec::with_capacity(total as usize);
+            framed.extend_from_slice(&total.to_be_bytes());
+            framed.extend_from_slice(&0x0200u16.to_be_bytes());
+            framed.extend_from_slice(&[0u8; 6]);
+            framed.append(&mut packet);
+            packet = framed;
+        }
+        self.exchange(OP_EEPROM_QUEUE, &[0, packet.len() as u32, 0], &packet)?;
         self.exchange(OP_EEPROM_RESULT, &[0, 1, 0], &[])?;
         Ok(())
     }
 
     /// Read a big-endian u32 shutter counter from EEPROM at `address`.
-    pub fn read_shutter_count(&mut self, address: u32) -> Result<u32, ServiceError> {
-        let data = self.read_eeprom(address, 4)?;
+    pub fn read_shutter_count(
+        &mut self,
+        address: u32,
+        packet_header: bool,
+    ) -> Result<u32, ServiceError> {
+        let data = self.read_eeprom(address, 4, packet_header)?;
         if data.len() < 4 {
             return Err(ServiceError::Truncated {
                 expected: 4,
@@ -132,8 +174,12 @@ impl<T: Transport> ServiceSession<T> {
     }
 
     /// Read a big-endian u8 counter from EEPROM at `address`.
-    pub fn read_eeprom_u8(&mut self, address: u32) -> Result<u8, ServiceError> {
-        let data = self.read_eeprom(address, 1)?;
+    pub fn read_eeprom_u8(
+        &mut self,
+        address: u32,
+        packet_header: bool,
+    ) -> Result<u8, ServiceError> {
+        let data = self.read_eeprom(address, 1, packet_header)?;
         if data.is_empty() {
             return Err(ServiceError::Truncated {
                 expected: 1,
@@ -144,8 +190,13 @@ impl<T: Transport> ServiceSession<T> {
     }
 
     /// Read an inclusive EEPROM address range.
-    pub fn read_eeprom_range(&mut self, start: u32, end: u32) -> Result<Vec<u8>, ServiceError> {
-        self.read_eeprom(start, end - start + 1)
+    pub fn read_eeprom_range(
+        &mut self,
+        start: u32,
+        end: u32,
+        packet_header: bool,
+    ) -> Result<Vec<u8>, ServiceError> {
+        self.read_eeprom(start, end - start + 1, packet_header)
     }
 
     /// Read via the block operation: `offset` is relative to the model's
@@ -323,7 +374,7 @@ mod tests {
             ok(&[0x61]),
         ]);
         let mut session = ServiceSession::new(transport);
-        let count = session.read_shutter_count(0x48).unwrap();
+        let count = session.read_shutter_count(0x48, false).unwrap();
         assert_eq!(count, 0x0001_0203);
         let requests = session.transport.requests.borrow();
         assert_eq!(requests[0].opcode, OP_EEPROM_QUEUE);
@@ -340,6 +391,34 @@ mod tests {
         assert_eq!(requests[4].data, [0x51, 0x51]);
         assert_eq!(requests[5].opcode, OP_EEPROM_RESULT);
         assert_eq!(requests[5].parameters, [0, 1, 0]);
+    }
+
+    #[test]
+    fn d80_dialect_wraps_command_in_packet_header() {
+        let transport = FakeTransport::new(vec![
+            ok(&[]),
+            ok(&[0x61]),
+            ok(&[]),
+            ok(&[0x00, 0x01, 0x02, 0x03]),
+            ok(&[]),
+            ok(&[0x61]),
+        ]);
+        let mut session = ServiceSession::new(transport);
+        let count = session.read_shutter_count(0x48, true).unwrap();
+        assert_eq!(count, 0x0001_0203);
+        let requests = session.transport.requests.borrow();
+        assert_eq!(requests[2].parameters, [0, 17, 0]);
+        assert_eq!(
+            requests[2].data,
+            [
+                0, 0, 0, 17, 0x02, 0x00, 0, 0, 0, 0, 0, 0, 0x41, 0x55, 0x00, 0x48, 0x04
+            ]
+        );
+        assert_eq!(requests[4].parameters, [0, 14, 0]);
+        assert_eq!(
+            requests[4].data,
+            [0, 0, 0, 14, 0x02, 0x00, 0, 0, 0, 0, 0, 0, 0x51, 0x51]
+        );
     }
 
     #[test]
@@ -361,9 +440,9 @@ mod tests {
         }
         let transport = FakeTransport::new(responses);
         let mut session = ServiceSession::new(transport);
-        let error_count = session.read_eeprom_u8(0x49).unwrap();
-        let stamp = session.read_eeprom_range(0x55, 0x58).unwrap();
-        let timestamp = session.read_eeprom_range(0x60, 0x62).unwrap();
+        let error_count = session.read_eeprom_u8(0x49, false).unwrap();
+        let stamp = session.read_eeprom_range(0x55, 0x58, false).unwrap();
+        let timestamp = session.read_eeprom_range(0x60, 0x62, false).unwrap();
         assert_eq!(error_count, 5);
         assert_eq!(stamp, [0x11, 0x22, 0x33, 0x44]);
         assert_eq!(timestamp, [0xaa, 0xbb, 0xcc]);
@@ -372,6 +451,8 @@ mod tests {
         for index in [5, 11, 17] {
             assert_eq!(requests[index].opcode, OP_EEPROM_QUEUE);
             assert_eq!(requests[index].data, [0x51, 0x51]);
+            assert_eq!(requests[index + 1].opcode, OP_EEPROM_RESULT);
+            assert_eq!(requests[index + 1].parameters, [0, 1, 0]);
         }
     }
 

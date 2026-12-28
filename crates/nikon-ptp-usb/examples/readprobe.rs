@@ -65,6 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if op == "eepromread" {
+        let packet_header = get("--packet-header").is_some();
         // Optional suspend prelude: queue [0x53, 0x53], read 1-byte result.
         match session.send(0xFDB2, &[0, 2, 0], &[0x53, 0x53]) {
             Ok(resp) => println!("FDB2 suspend queue: {}", resp.response_code()),
@@ -81,16 +82,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
             Err(error) => println!("FEB2 suspend: ERROR {error}"),
         }
-        // Queue an EEPROM-read command (reference protocol): command packet
-        // [0x41, 0x55, addr_hi, addr_lo, len] sent as the FDB2 data phase,
-        // then read the result buffer via FEB2.
-        let packet = [
+        // Queue an EEPROM-read command: command bytes [0x41, 0x55, addr_hi,
+        // addr_lo, len] as the FDB2 data phase, optionally wrapped in the
+        // 12-byte H8S packet header (older-generation dialect with
+        // --packet-header), then read the result buffer via FEB2.
+        let mut packet = vec![
             0x41,
             0x55,
             ((addr >> 8) & 0xFF) as u8,
             (addr & 0xFF) as u8,
             len as u8,
         ];
+        if packet_header {
+            let total = packet.len() as u32 + 12;
+            let mut framed = Vec::with_capacity(total as usize);
+            framed.extend_from_slice(&total.to_be_bytes());
+            framed.extend_from_slice(&0x0200u16.to_be_bytes());
+            framed.extend_from_slice(&[0u8; 6]);
+            framed.append(&mut packet);
+            packet = framed;
+        }
         match session.send(0xFDB2, &[0, packet.len() as u32, 0], &packet) {
             Ok(resp) => println!("FDB2 queue: {}", resp.response_code()),
             Err(error) => println!("FDB2 queue: ERROR {error}"),
@@ -112,6 +123,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             Err(error) => println!("EEPROMREAD ERROR {error}"),
+        }
+        // Resume the sub-controller: queue [0x51, 0x51] (same framing), read
+        // the 1-byte result, so the body keeps its power button responsive.
+        let mut resume = vec![0x51, 0x51];
+        if packet_header {
+            let total = resume.len() as u32 + 12;
+            let mut framed = Vec::with_capacity(total as usize);
+            framed.extend_from_slice(&total.to_be_bytes());
+            framed.extend_from_slice(&0x0200u16.to_be_bytes());
+            framed.extend_from_slice(&[0u8; 6]);
+            framed.append(&mut resume);
+            resume = framed;
+        }
+        match session.send(0xFDB2, &[0, resume.len() as u32, 0], &resume) {
+            Ok(resp) => println!("FDB2 resume queue: {}", resp.response_code()),
+            Err(error) => println!("FDB2 resume queue: ERROR {error}"),
+        }
+        match session.send(OP_EEPROM_READ, &[0, 1, 0], &[]) {
+            Ok(resp) => println!(
+                "FEB2 resume result: {} data={}",
+                resp.response_code(),
+                resp.data
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            ),
+            Err(error) => println!("FEB2 resume: ERROR {error}"),
         }
         let exit = session.send(OP_EXIT_SERVICE, &[0, 0, 0], &[])?;
         println!("EXIT_SERVICE: {}", exit.response_code());

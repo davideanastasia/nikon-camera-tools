@@ -85,7 +85,7 @@ impl App {
         let transport = nikon_ptp_usb::PtpSession::open(device).ok()?;
         let mut session = ServiceSession::new(transport);
         session.enter_service().ok()?;
-        let count = session.read_shutter_count(address).ok()?;
+        let count = session.read_shutter_count(address, false).ok()?;
         let _ = session.exit_service();
         Some(count)
     }
@@ -107,7 +107,7 @@ impl App {
         session.enter_service().ok()?;
         let mut lines = Vec::new();
         if let Some(address) = profile.error_event_count_address {
-            match session.read_eeprom_u8(address) {
+            match session.read_eeprom_u8(address, false) {
                 Ok(count) => lines.push(format!("  error events: {count}")),
                 Err(_) => lines.push("  warning: error events unavailable".to_owned()),
             }
@@ -117,7 +117,7 @@ impl App {
             ("timestamp", profile.timestamp_range),
         ] {
             if let Some((start, end)) = range {
-                match session.read_eeprom_range(start, end) {
+                match session.read_eeprom_range(start, end, false) {
                     Ok(data) => lines.push(format!(
                         "  {label}: {}",
                         data.iter()
