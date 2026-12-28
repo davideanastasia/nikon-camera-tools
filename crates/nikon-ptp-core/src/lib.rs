@@ -134,6 +134,8 @@ pub enum PtpError {
     ShortContainer,
     #[error("invalid container length {0}")]
     InvalidLength(usize),
+    #[error("invalid device info dataset: {0}")]
+    InvalidDeviceInfo(String),
     #[error("too many parameters: {0} (maximum {MAX_PARAMETERS})")]
     TooManyParameters(usize),
     #[error("transaction {got} does not match expected transaction {expected}")]
@@ -397,6 +399,125 @@ impl ResponseAssembler {
     }
 }
 
+/// Parsed PTP `GetDeviceInfo` dataset.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub standard_version: u16,
+    pub extension_version: u16,
+    pub extension_id: u32,
+    pub vendor_extension_version: u16,
+    pub vendor_extension_description: String,
+    pub functional_mode: u16,
+    pub operations: Vec<u16>,
+    pub events: Vec<u16>,
+    pub device_properties: Vec<u16>,
+    pub capture_formats: Vec<u16>,
+    pub image_formats: Vec<u16>,
+    pub manufacturer: String,
+    pub model: String,
+    pub device_version: String,
+    pub serial_number: String,
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, count: usize) -> Result<&'a [u8], PtpError> {
+        let end = self
+            .offset
+            .checked_add(count)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or_else(|| PtpError::InvalidDeviceInfo("truncated dataset".to_owned()))?;
+        let slice = &self.bytes[self.offset..end];
+        self.offset = end;
+        Ok(slice)
+    }
+
+    fn u16(&mut self) -> Result<u16, PtpError> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
+    fn u32(&mut self) -> Result<u32, PtpError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn ptp_string(&mut self) -> Result<String, PtpError> {
+        let first = self.take(1)?[0];
+        let char_count = if first == 0xFF {
+            self.u32()? as usize
+        } else {
+            first as usize
+        };
+        if char_count == 0 {
+            return Ok(String::new());
+        }
+        let raw = self.take(char_count * 2)?;
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect();
+        let text = String::from_utf16_lossy(&units);
+        Ok(text.trim_end_matches('\0').to_owned())
+    }
+
+    fn u16_array(&mut self) -> Result<Vec<u16>, PtpError> {
+        let count = self.u16()? as usize;
+        let raw = self.take(count * 2)?;
+        Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect())
+    }
+}
+
+impl DeviceInfo {
+    pub fn parse(data: &[u8]) -> Result<Self, PtpError> {
+        let mut cursor = Cursor {
+            bytes: data,
+            offset: 0,
+        };
+        let standard_version = cursor.u16()?;
+        let extension_version = cursor.u16()?;
+        let extension_id = cursor.u32()?;
+        let vendor_extension_version = cursor.u16()?;
+        let vendor_extension_description = cursor.ptp_string()?;
+        let functional_mode = cursor.u16()?;
+        let operations = cursor.u16_array()?;
+        let events = cursor.u16_array()?;
+        let device_properties = cursor.u16_array()?;
+        let capture_formats = cursor.u16_array()?;
+        let image_formats = cursor.u16_array()?;
+        let manufacturer = cursor.ptp_string()?;
+        let model = cursor.ptp_string()?;
+        let device_version = cursor.ptp_string()?;
+        let serial_number = cursor.ptp_string()?;
+        Ok(Self {
+            standard_version,
+            extension_version,
+            extension_id,
+            vendor_extension_version,
+            vendor_extension_description,
+            functional_mode,
+            operations,
+            events,
+            device_properties,
+            capture_formats,
+            image_formats,
+            manufacturer,
+            model,
+            device_version,
+            serial_number,
+        })
+    }
+}
+
 pub trait Transport {
     fn send(
         &mut self,
@@ -562,6 +683,51 @@ mod tests {
             .unwrap();
         assert_eq!(done.data, b"abcd");
         assert!(assembler.is_complete());
+    }
+
+    fn ptp_string(text: &str) -> Vec<u8> {
+        let mut bytes = vec![(text.chars().count() + 1) as u8];
+        for unit in text.encode_utf16().chain(std::iter::once(0)) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn parse_device_info_dataset() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&100u16.to_le_bytes());
+        data.extend_from_slice(&6u16.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&100u16.to_le_bytes());
+        data.extend_from_slice(&ptp_string("microsoft.com: 1.0"));
+        data.extend_from_slice(&0u16.to_le_bytes());
+        for values in [
+            &[0x1001u16, 0x1002][..],
+            &[0x4001][..],
+            &[][..],
+            &[0x3001][..],
+            &[0x3801][..],
+        ] {
+            data.extend_from_slice(&(values.len() as u16).to_le_bytes());
+            for value in values {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        data.extend_from_slice(&ptp_string("Nikon Corporation"));
+        data.extend_from_slice(&ptp_string("TESTCAM"));
+        data.extend_from_slice(&ptp_string("V2.00"));
+        data.extend_from_slice(&ptp_string("1234567"));
+
+        let info = DeviceInfo::parse(&data).unwrap();
+        assert_eq!(info.standard_version, 100);
+        assert_eq!(info.vendor_extension_description, "microsoft.com: 1.0");
+        assert_eq!(info.operations, [0x1001, 0x1002]);
+        assert_eq!(info.manufacturer, "Nikon Corporation");
+        assert_eq!(info.model, "TESTCAM");
+        assert_eq!(info.device_version, "V2.00");
+        assert_eq!(info.serial_number, "1234567");
+        assert!(DeviceInfo::parse(&data[..10]).is_err());
     }
 
     #[test]

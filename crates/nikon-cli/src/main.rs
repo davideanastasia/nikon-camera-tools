@@ -31,3 +31,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_covers_every_command() {
+        let command = Cli::command();
+        let subcommands = command
+            .get_subcommands()
+            .filter(|subcommand| subcommand.get_name() != "help")
+            .count();
+        assert_eq!(
+            subcommands,
+            App::commands().len(),
+            "every nikon_app::Command must have a CLI subcommand"
+        );
+    }
+}

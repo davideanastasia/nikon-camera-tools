@@ -61,6 +61,8 @@ Implement `Info` through `nikon-app` for both frontends; add the command-enumera
 
 **Exit:** `nikon-cli info` and the GUI Refresh button list identical devices/profiles.
 
+**Status:** done. `nikon-ptp-core` gained a `DeviceInfo` dataset parser; `nikon-app::info()` now opens a session per device, reads DeviceInfo identity (model/version/serial), and reports exact vs PID-only match confidence (falling back to PID-only with a warning when probing fails). The GUI loads profiles from `profiles/` like the CLI and dispatches through `execute(Command::Info)`. Parity is enforced by tests in both binary crates (GUI registry covers every `Command` variant; CLI subcommand count equals variant count). Per the parity rule, `Command` currently contains only implemented variants (`Info`); future feature variants will be added together with both frontends. Live Exact-match smoke test pending a reconnected camera (DeviceInfo `V1.11` observed earlier normalizes to the 1.11 profile).
+
 ## T6 — Read-only validation
 
 Wire `identify`, `enter_service`, `read_mem_direct`, `read_mem_block` with profile addresses; `dump --all` into `backups/<model>_<serial>/<date>/`.

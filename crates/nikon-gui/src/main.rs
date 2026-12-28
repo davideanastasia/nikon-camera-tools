@@ -1,5 +1,12 @@
+use std::path::Path;
+
 use iced::widget::{Column, button, column, text};
-use nikon_app::App;
+use nikon_app::{App, Command};
+use nikon_models::ProfileRegistry;
+
+/// Every command with a GUI counterpart. The parity test below fails CI
+/// if a `nikon_app::Command` variant has no entry here.
+const GUI_COMMANDS: &[Command] = &[Command::Info];
 
 #[derive(Debug, Clone)]
 enum Message {
@@ -11,11 +18,21 @@ struct State {
     lines: Vec<String>,
 }
 
+fn load_app() -> Result<App, String> {
+    ProfileRegistry::load_dir(Path::new("profiles"))
+        .map(App::new)
+        .map_err(|error| error.to_string())
+}
+
 fn update(state: &mut State, message: Message) {
     match message {
         Message::Refresh => {
-            let app = App::default();
-            state.lines = app.info().unwrap_or_else(|error| vec![error.to_string()]);
+            state.lines = match load_app() {
+                Ok(app) => app
+                    .execute(Command::Info)
+                    .unwrap_or_else(|error| vec![error.to_string()]),
+                Err(error) => vec![format!("failed to load profiles: {error}")],
+            };
         }
     }
 }
@@ -35,4 +52,25 @@ fn view(state: &State) -> Column<'_, Message> {
 
 fn main() -> iced::Result {
     iced::run(update, view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_covers_every_command() {
+        let mut registered: Vec<&Command> = GUI_COMMANDS.iter().collect();
+        let mut all = App::commands();
+        registered.sort_by_key(|command| format!("{command:?}"));
+        all.sort_by_key(|command| format!("{command:?}"));
+        assert_eq!(
+            registered.len(),
+            all.len(),
+            "GUI_COMMANDS out of sync with nikon_app::Command"
+        );
+        for (left, right) in registered.iter().zip(all.iter()) {
+            assert_eq!(*left, right);
+        }
+    }
 }

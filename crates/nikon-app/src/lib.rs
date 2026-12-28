@@ -1,40 +1,12 @@
-use std::path::PathBuf;
-
 use clap::Subcommand;
 use strum::IntoEnumIterator;
 
 use nikon_models::{ModelProfile, ProfileMatch, ProfileRegistry};
-use nikon_ptp_core::PtpError;
+use nikon_ptp_core::{DeviceInfo, OP_GET_DEVICE_INFO_MTP, PtpError, Transport};
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand, strum::EnumIter)]
 pub enum Command {
     Info,
-    EnterService,
-    DumpAll {
-        out: Option<PathBuf>,
-    },
-    CalShow {
-        block: String,
-    },
-    CalWrite {
-        block: String,
-        field: String,
-        value: String,
-        #[arg(long)]
-        dry_run: bool,
-    },
-    AfShiftGet,
-    AfShiftSet {
-        value: i16,
-    },
-    AfCalibrate {
-        lens: Option<String>,
-    },
-    ErrorsList,
-    ErrorsReset,
-    Restore {
-        from: PathBuf,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +59,14 @@ impl App {
             .ok_or(AppError::NoProfile)
     }
 
+    fn probe_device_info(device: nikon_ptp_usb::DeviceDescriptor) -> Option<DeviceInfo> {
+        let mut session = nikon_ptp_usb::PtpSession::open(device).ok()?;
+        let response = session.send(OP_GET_DEVICE_INFO_MTP, &[], &[]).ok()?;
+        let info = DeviceInfo::parse(&response.data).ok()?;
+        let _ = session.close();
+        Some(info)
+    }
+
     pub fn info(&self) -> Result<Vec<String>, AppError> {
         let mut lines = Vec::new();
         for device in nikon_ptp_usb::list_devices()? {
@@ -94,7 +74,26 @@ impl App {
                 "bus {} device {} pid 0x{:04X}",
                 device.bus, device.address, device.product_id
             ));
-            match self.select_profile(device.product_id, None, None) {
+            let identity = Self::probe_device_info(device);
+            let (model, firmware) = match &identity {
+                Some(info) => {
+                    lines.push(format!(
+                        "  device model={:?} version={:?} serial={:?}",
+                        info.model, info.device_version, info.serial_number
+                    ));
+                    (
+                        Some(info.model.as_str()),
+                        Some(info.device_version.as_str()),
+                    )
+                }
+                None => {
+                    lines.push(
+                        "  warning: device info unavailable; matched by USB PID only".to_owned(),
+                    );
+                    (None, None)
+                }
+            };
+            match self.select_profile(device.product_id, model, firmware) {
                 Ok(matched) => {
                     lines.push(format!(
                         "  profile {} firmware {} match {:?} writes_allowed={}",
@@ -125,7 +124,6 @@ impl App {
     pub fn execute(&self, command: Command) -> Result<Vec<String>, AppError> {
         match command {
             Command::Info => self.info(),
-            other => Err(AppError::NotImplemented(format!("{other:?}"))),
         }
     }
 }

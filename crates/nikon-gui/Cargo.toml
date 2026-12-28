@@ -8,3 +8,4 @@ license.workspace = true
 [dependencies]
 iced.workspace = true
 nikon-app.workspace = true
+nikon-models.workspace = true
