@@ -90,6 +90,48 @@ impl App {
         Some(count)
     }
 
+    /// Read the profile's extra EEPROM status fields (error-event counter,
+    /// rolling event stamp, obfuscated timestamp) in one service session.
+    fn probe_status_fields(
+        device: nikon_ptp_usb::DeviceDescriptor,
+        profile: &ModelProfile,
+    ) -> Option<Vec<String>> {
+        if profile.error_event_count_address.is_none()
+            && profile.event_stamp_range.is_none()
+            && profile.timestamp_range.is_none()
+        {
+            return None;
+        }
+        let transport = nikon_ptp_usb::PtpSession::open(device).ok()?;
+        let mut session = ServiceSession::new(transport);
+        session.enter_service().ok()?;
+        let mut lines = Vec::new();
+        if let Some(address) = profile.error_event_count_address {
+            match session.read_eeprom_u8(address) {
+                Ok(count) => lines.push(format!("  error events: {count}")),
+                Err(_) => lines.push("  warning: error events unavailable".to_owned()),
+            }
+        }
+        for (label, range) in [
+            ("event stamp", profile.event_stamp_range),
+            ("timestamp", profile.timestamp_range),
+        ] {
+            if let Some((start, end)) = range {
+                match session.read_eeprom_range(start, end) {
+                    Ok(data) => lines.push(format!(
+                        "  {label}: {}",
+                        data.iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>()
+                    )),
+                    Err(_) => lines.push(format!("  warning: {label} unavailable")),
+                }
+            }
+        }
+        let _ = session.exit_service();
+        Some(lines)
+    }
+
     pub fn info(&self) -> Result<Vec<String>, AppError> {
         let mut lines = Vec::new();
         for device in nikon_ptp_usb::list_devices()? {
@@ -140,6 +182,9 @@ impl App {
                             Some(count) => lines.push(format!("  shutter count: {count}")),
                             None => lines.push("  warning: shutter count unavailable".to_owned()),
                         }
+                    }
+                    if let Some(lines_to_add) = Self::probe_status_fields(device, matched.profile) {
+                        lines.extend(lines_to_add);
                     }
                 }
                 Err(AppError::NoProfile) => {

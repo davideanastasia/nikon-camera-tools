@@ -101,6 +101,23 @@ impl<T: Transport> ServiceSession<T> {
         Ok(u32::from_be_bytes(data[..4].try_into().unwrap()))
     }
 
+    /// Read a big-endian u8 counter from EEPROM at `address`.
+    pub fn read_eeprom_u8(&mut self, address: u32) -> Result<u8, ServiceError> {
+        let data = self.read_eeprom(address, 1)?;
+        if data.is_empty() {
+            return Err(ServiceError::Truncated {
+                expected: 1,
+                got: 0,
+            });
+        }
+        Ok(data[0])
+    }
+
+    /// Read an inclusive EEPROM address range.
+    pub fn read_eeprom_range(&mut self, start: u32, end: u32) -> Result<Vec<u8>, ServiceError> {
+        self.read_eeprom(start, end - start + 1)
+    }
+
     /// Read via the block operation: `offset` is relative to the model's
     /// base pointer (callers compute `address - base`). Transfers are
     /// chunked at 0x800 bytes, matching the firmware handler's buffer.
@@ -286,6 +303,23 @@ mod tests {
         assert_eq!(requests[2].data, [0x41, 0x55, 0x00, 0x48, 0x04]);
         assert_eq!(requests[3].opcode, OP_EEPROM_RESULT);
         assert_eq!(requests[3].parameters, [0, 4, 0]);
+    }
+
+    #[test]
+    fn status_fields_read_in_one_session() {
+        let transport = FakeTransport::new(vec![
+            ok(&[]),
+            ok(&[0x05]),
+            ok(&[0x11, 0x22, 0x33, 0x44]),
+            ok(&[0xaa, 0xbb, 0xcc]),
+        ]);
+        let mut session = ServiceSession::new(transport);
+        let error_count = session.read_eeprom_u8(0x49).unwrap();
+        let stamp = session.read_eeprom_range(0x55, 0x58).unwrap();
+        let timestamp = session.read_eeprom_range(0x60, 0x62).unwrap();
+        assert_eq!(error_count, 5);
+        assert_eq!(stamp, [0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(timestamp, [0xaa, 0xbb, 0xcc]);
     }
 
     #[test]

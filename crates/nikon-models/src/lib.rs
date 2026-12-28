@@ -42,6 +42,15 @@ pub struct ModelProfile {
     /// Sub-controller EEPROM address of the u32be lifetime shutter counter.
     #[serde(default)]
     pub shutter_count_address: Option<u32>,
+    /// Sub-controller EEPROM address of the u8 error-event counter.
+    #[serde(default)]
+    pub error_event_count_address: Option<u32>,
+    /// Inclusive EEPROM address range of the per-event rolling stamp.
+    #[serde(default)]
+    pub event_stamp_range: Option<(u32, u32)>,
+    /// Inclusive EEPROM address range of the obfuscated timestamp.
+    #[serde(default)]
+    pub timestamp_range: Option<(u32, u32)>,
 }
 
 impl ModelProfile {
@@ -87,6 +96,25 @@ impl ModelProfile {
             return Err(ProfileError::Invalid(format!(
                 "shutter_count_address 0x{address:X} exceeds the 16-bit EEPROM address space"
             )));
+        }
+        if let Some(address) = self.error_event_count_address
+            && address > 0xFFFF
+        {
+            return Err(ProfileError::Invalid(format!(
+                "error_event_count_address 0x{address:X} exceeds the 16-bit EEPROM address space"
+            )));
+        }
+        for (name, range) in [
+            ("event_stamp_range", self.event_stamp_range),
+            ("timestamp_range", self.timestamp_range),
+        ] {
+            if let Some((start, end)) = range
+                && (start > 0xFFFF || end > 0xFFFF || start > end)
+            {
+                return Err(ProfileError::Invalid(format!(
+                    "{name} {start:#x}..{end:#x} is not a valid ascending 16-bit EEPROM range"
+                )));
+            }
         }
         if let Some(af) = &self.af_fine_tune {
             if af.min > af.max {
@@ -136,7 +164,8 @@ pub fn normalize_identity(value: &str) -> String {
     }
     // Terse service firmware codes from FE01 look like "111b"/"222c":
     // three digits (major.minor-tens) plus an optional build letter.
-    // Normalize to dotted form "1.11"/"2.22" for comparison with profiles.
+    // Normalize to dotted form for comparison with profiles (e.g. three
+    // digits "abc" become "a.bc").
     let digits: String = text.chars().take_while(|ch| ch.is_ascii_digit()).collect();
     let suffix = &text[digits.len()..];
     if digits.len() == 3 && suffix.chars().all(|ch| ch.is_ascii_alphabetic()) {
@@ -311,6 +340,9 @@ mod tests {
             features: HashMap::from([("user_assisted_af".to_owned(), true)]),
             af_fine_tune: None,
             shutter_count_address: None,
+            error_event_count_address: None,
+            event_stamp_range: None,
+            timestamp_range: None,
         }
     }
 
