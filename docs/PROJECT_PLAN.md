@@ -166,6 +166,8 @@ Order by value/risk:
 5. Body/sensor serial read/write (higher legal sensitivity — document)
 6. Factory reset / region / language lock (last, highest risk)
 
+Update: on the D90 the corpus decode (2026-12-28) established the EEPROM field semantics (shutter total `0x48` u32be, error-event counter `0x49`, event stamp `0x55–0x58`, obfuscated timestamp `0x60–0x63`) and proved **no plaintext error log exists** — a Tornado-style detailed log would require a proprietary code→text database keyed on encoded fields. Deliverable instead: read-only status fields (shutter total, error-event count, stamps) exposed via `info` and a future `status` command.
+
 ### Phase 8 — CLI + GUI in lockstep (est. 3–4 weeks)
 Both frontends are built **together, feature by feature**. Rule: no `nikon-app::Command` variant ships until it has both a CLI subcommand and a GUI control.
 
