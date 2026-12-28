@@ -66,7 +66,29 @@ impl<T: Transport> ServiceSession<T> {
     /// per chunk a read command `[0x41, 0x55, addr_hi, addr_lo, len]`
     /// queued via `FDB2` (data phase) and the result read via `FEB2`.
     /// Addresses are 16-bit; chunks are at most 255 bytes.
+    ///
+    /// **The sub-controller MUST be resumed afterwards** — it handles the
+    /// power button/dials/LCD, so a camera left suspended ignores the power
+    /// button until battery removal. `resume_sub_controller` is therefore
+    /// sent on both success and error paths.
     pub fn read_eeprom(&mut self, address: u32, length: u32) -> Result<Vec<u8>, ServiceError> {
+        let result = self.read_eeprom_suspended(address, length);
+        // Always resume, even when the reads failed: a wedged sub-controller
+        // is worse than a failed read.
+        if let Err(resume_error) = self.resume_sub_controller() {
+            return match result {
+                Ok(_) => Err(resume_error),
+                Err(read_error) => Err(read_error),
+            };
+        }
+        result
+    }
+
+    fn read_eeprom_suspended(
+        &mut self,
+        address: u32,
+        length: u32,
+    ) -> Result<Vec<u8>, ServiceError> {
         self.exchange(OP_EEPROM_QUEUE, &[0, 2, 0], &[0x53, 0x53])?;
         self.exchange(OP_EEPROM_RESULT, &[0, 1, 0], &[])?;
         let mut data = Vec::with_capacity(length as usize);
@@ -87,6 +109,14 @@ impl<T: Transport> ServiceSession<T> {
             done += chunk;
         }
         Ok(data)
+    }
+
+    /// Wake the sub-controller after a suspend: queue resume packet
+    /// `0x51 0x51` via `FDB2`, then read the 1-byte result via `FEB2`.
+    pub fn resume_sub_controller(&mut self) -> Result<(), ServiceError> {
+        self.exchange(OP_EEPROM_QUEUE, &[0, 2, 0], &[0x51, 0x51])?;
+        self.exchange(OP_EEPROM_RESULT, &[0, 1, 0], &[])?;
+        Ok(())
     }
 
     /// Read a big-endian u32 shutter counter from EEPROM at `address`.
@@ -289,6 +319,8 @@ mod tests {
             ok(&[0x61]),
             ok(&[]),
             ok(&[0x00, 0x01, 0x02, 0x03]),
+            ok(&[]),
+            ok(&[0x61]),
         ]);
         let mut session = ServiceSession::new(transport);
         let count = session.read_shutter_count(0x48).unwrap();
@@ -303,16 +335,31 @@ mod tests {
         assert_eq!(requests[2].data, [0x41, 0x55, 0x00, 0x48, 0x04]);
         assert_eq!(requests[3].opcode, OP_EEPROM_RESULT);
         assert_eq!(requests[3].parameters, [0, 4, 0]);
+        assert_eq!(requests[4].opcode, OP_EEPROM_QUEUE);
+        assert_eq!(requests[4].parameters, [0, 2, 0]);
+        assert_eq!(requests[4].data, [0x51, 0x51]);
+        assert_eq!(requests[5].opcode, OP_EEPROM_RESULT);
+        assert_eq!(requests[5].parameters, [0, 1, 0]);
     }
 
     #[test]
     fn status_fields_read_in_one_session() {
-        let transport = FakeTransport::new(vec![
-            ok(&[]),
-            ok(&[0x05]),
-            ok(&[0x11, 0x22, 0x33, 0x44]),
-            ok(&[0xaa, 0xbb, 0xcc]),
-        ]);
+        let mut responses = Vec::new();
+        for data in [
+            vec![0x05u8],
+            vec![0x11, 0x22, 0x33, 0x44],
+            vec![0xaa, 0xbb, 0xcc],
+        ] {
+            responses.extend([
+                ok(&[]),
+                ok(&[0x61]),
+                ok(&[]),
+                ok(&data),
+                ok(&[]),
+                ok(&[0x61]),
+            ]);
+        }
+        let transport = FakeTransport::new(responses);
         let mut session = ServiceSession::new(transport);
         let error_count = session.read_eeprom_u8(0x49).unwrap();
         let stamp = session.read_eeprom_range(0x55, 0x58).unwrap();
@@ -320,6 +367,12 @@ mod tests {
         assert_eq!(error_count, 5);
         assert_eq!(stamp, [0x11, 0x22, 0x33, 0x44]);
         assert_eq!(timestamp, [0xaa, 0xbb, 0xcc]);
+        let requests = session.transport.requests.borrow();
+        assert_eq!(requests.len(), 18);
+        for index in [5, 11, 17] {
+            assert_eq!(requests[index].opcode, OP_EEPROM_QUEUE);
+            assert_eq!(requests[index].data, [0x51, 0x51]);
+        }
     }
 
     #[test]
