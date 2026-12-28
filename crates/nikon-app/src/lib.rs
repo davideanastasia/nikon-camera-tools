@@ -75,6 +75,7 @@ impl App {
                 device.bus, device.address, device.product_id
             ));
             let identity = Self::probe_device_info(device);
+            let probe_failed = identity.is_none();
             let (model, firmware) = match &identity {
                 Some(info) => {
                     lines.push(format!(
@@ -103,6 +104,12 @@ impl App {
                         matched.allows_writes()
                     ));
                     for warning in &matched.warnings {
+                        if probe_failed
+                            && (warning.contains("no model identity")
+                                || warning.contains("no firmware identity"))
+                        {
+                            continue;
+                        }
                         lines.push(format!("  warning: {warning}"));
                     }
                 }

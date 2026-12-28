@@ -403,7 +403,6 @@ impl ResponseAssembler {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub standard_version: u16,
-    pub extension_version: u16,
     pub extension_id: u32,
     pub vendor_extension_version: u16,
     pub vendor_extension_description: String,
@@ -467,13 +466,21 @@ impl<'a> Cursor<'a> {
 
     fn u16_array(&mut self) -> Result<Vec<u16>, PtpError> {
         let count = self.u16()? as usize;
-        let raw = self.take(count * 2)?;
-        Ok(raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|chunk| u16::from_le_bytes(*chunk))
-            .collect())
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        // Nikon datasets prefix each array with an uncounted zero entry;
+        // standard datasets do not. Accept both: a leading zero is skipped
+        // and `count` further values are read.
+        let first = self.u16()?;
+        let mut values = Vec::with_capacity(count);
+        if first != 0 {
+            values.push(first);
+        }
+        while values.len() < count {
+            values.push(self.u16()?);
+        }
+        Ok(values)
     }
 }
 
@@ -484,7 +491,6 @@ impl DeviceInfo {
             offset: 0,
         };
         let standard_version = cursor.u16()?;
-        let extension_version = cursor.u16()?;
         let extension_id = cursor.u32()?;
         let vendor_extension_version = cursor.u16()?;
         let vendor_extension_description = cursor.ptp_string()?;
@@ -500,7 +506,6 @@ impl DeviceInfo {
         let serial_number = cursor.ptp_string()?;
         Ok(Self {
             standard_version,
-            extension_version,
             extension_id,
             vendor_extension_version,
             vendor_extension_description,
@@ -697,20 +702,26 @@ mod tests {
     fn parse_device_info_dataset() {
         let mut data = Vec::new();
         data.extend_from_slice(&100u16.to_le_bytes());
-        data.extend_from_slice(&6u16.to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&6u32.to_le_bytes());
         data.extend_from_slice(&100u16.to_le_bytes());
         data.extend_from_slice(&ptp_string("microsoft.com: 1.0"));
         data.extend_from_slice(&0u16.to_le_bytes());
-        for values in [
+        for (index, values) in [
             &[0x1001u16, 0x1002][..],
             &[0x4001][..],
             &[][..],
             &[0x3001][..],
             &[0x3801][..],
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             data.extend_from_slice(&(values.len() as u16).to_le_bytes());
-            for value in values {
+            if index == 0 {
+                // Nikon-style leading zero entry (not counted).
+                data.extend_from_slice(&0u16.to_le_bytes());
+            }
+            for value in *values {
                 data.extend_from_slice(&value.to_le_bytes());
             }
         }
