@@ -1,6 +1,7 @@
 model = "D90"
 firmware = "1.01"
 usb_pids = [0x0421]
+shutter_count_address = 0x48
 
 [addresses]
 

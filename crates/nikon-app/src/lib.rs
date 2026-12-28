@@ -81,6 +81,15 @@ impl App {
         Some(info)
     }
 
+    fn probe_shutter_count(device: nikon_ptp_usb::DeviceDescriptor, address: u32) -> Option<u32> {
+        let transport = nikon_ptp_usb::PtpSession::open(device).ok()?;
+        let mut session = ServiceSession::new(transport);
+        session.enter_service().ok()?;
+        let count = session.read_shutter_count(address).ok()?;
+        let _ = session.exit_service();
+        Some(count)
+    }
+
     pub fn info(&self) -> Result<Vec<String>, AppError> {
         let mut lines = Vec::new();
         for device in nikon_ptp_usb::list_devices()? {
@@ -125,6 +134,12 @@ impl App {
                             continue;
                         }
                         lines.push(format!("  warning: {warning}"));
+                    }
+                    if let Some(address) = matched.profile.shutter_count_address {
+                        match Self::probe_shutter_count(device, address) {
+                            Some(count) => lines.push(format!("  shutter count: {count}")),
+                            None => lines.push("  warning: shutter count unavailable".to_owned()),
+                        }
                     }
                 }
                 Err(AppError::NoProfile) => {

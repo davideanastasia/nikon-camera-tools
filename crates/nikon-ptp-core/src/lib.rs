@@ -27,6 +27,8 @@ pub const OP_READ_MEM_BLOCK: u16 = 0xFE31;
 pub const OP_WRITE_MEM_BLOCK: u16 = 0xFD31;
 pub const OP_READ_MEM_DIRECT: u16 = 0xFE34;
 pub const OP_WRITE_MEM_DIRECT: u16 = 0xFD34;
+pub const OP_EEPROM_QUEUE: u16 = 0xFDB2;
+pub const OP_EEPROM_RESULT: u16 = 0xFEB2;
 
 pub const RESPONSE_OK: u16 = 0x2001;
 pub const RESPONSE_GENERAL_ERROR: u16 = 0x2002;

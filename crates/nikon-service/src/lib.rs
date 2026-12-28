@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use nikon_ptp_core::{
-    OP_ENTER_SERVICE, OP_EXIT_SERVICE, OP_GET_FIRMWARE_VERSION, OP_GET_MODEL, OP_READ_MEM_BLOCK,
-    OP_READ_MEM_DIRECT, PtpContainer, PtpError, ResponseCode, Transport,
+    OP_EEPROM_QUEUE, OP_EEPROM_RESULT, OP_ENTER_SERVICE, OP_EXIT_SERVICE, OP_GET_FIRMWARE_VERSION,
+    OP_GET_MODEL, OP_READ_MEM_BLOCK, OP_READ_MEM_DIRECT, PtpContainer, PtpError, ResponseCode,
+    Transport,
 };
 #[cfg(feature = "unsafe-writes")]
 use nikon_ptp_core::{OP_WRITE_MEM_BLOCK, OP_WRITE_MEM_DIRECT};
@@ -15,6 +16,8 @@ pub enum ServiceError {
     Ptp(#[from] PtpError),
     #[error("camera rejected the request: {0}")]
     Rejected(ResponseCode),
+    #[error("truncated response: expected {expected} bytes, got {got}")]
+    Truncated { expected: usize, got: usize },
 }
 
 pub struct ServiceSession<T: Transport> {
@@ -55,6 +58,47 @@ impl<T: Transport> ServiceSession<T> {
     pub fn read_mem_direct(&mut self, address: u32, length: u32) -> Result<Vec<u8>, ServiceError> {
         let response = self.exchange(OP_READ_MEM_DIRECT, &[address, length, 0], &[])?;
         Ok(response.data)
+    }
+
+    /// Read sub-controller EEPROM via the queue/result opcode pair.
+    ///
+    /// Sequence: suspend packet (`0x53 0x53`) + 1-byte result check, then
+    /// per chunk a read command `[0x41, 0x55, addr_hi, addr_lo, len]`
+    /// queued via `FDB2` (data phase) and the result read via `FEB2`.
+    /// Addresses are 16-bit; chunks are at most 255 bytes.
+    pub fn read_eeprom(&mut self, address: u32, length: u32) -> Result<Vec<u8>, ServiceError> {
+        self.exchange(OP_EEPROM_QUEUE, &[0, 2, 0], &[0x53, 0x53])?;
+        self.exchange(OP_EEPROM_RESULT, &[0, 1, 0], &[])?;
+        let mut data = Vec::with_capacity(length as usize);
+        let mut done = 0u32;
+        while done < length {
+            let chunk = (length - done).min(0xFF);
+            let addr = address + done;
+            let packet = [
+                0x41,
+                0x55,
+                ((addr >> 8) & 0xFF) as u8,
+                (addr & 0xFF) as u8,
+                chunk as u8,
+            ];
+            self.exchange(OP_EEPROM_QUEUE, &[0, packet.len() as u32, 0], &packet)?;
+            let response = self.exchange(OP_EEPROM_RESULT, &[0, chunk, 0], &[])?;
+            data.extend_from_slice(&response.data);
+            done += chunk;
+        }
+        Ok(data)
+    }
+
+    /// Read a big-endian u32 shutter counter from EEPROM at `address`.
+    pub fn read_shutter_count(&mut self, address: u32) -> Result<u32, ServiceError> {
+        let data = self.read_eeprom(address, 4)?;
+        if data.len() < 4 {
+            return Err(ServiceError::Truncated {
+                expected: 4,
+                got: data.len(),
+            });
+        }
+        Ok(u32::from_be_bytes(data[..4].try_into().unwrap()))
     }
 
     /// Read via the block operation: `offset` is relative to the model's
@@ -219,6 +263,29 @@ mod tests {
         assert_eq!(requests[0].opcode, OP_READ_MEM_BLOCK);
         assert_eq!(requests[0].parameters, [0x40, 0x800, 0]);
         assert_eq!(requests[1].parameters, [0x840, 0x100, 0]);
+    }
+
+    #[test]
+    fn shutter_count_reads_eeprom_u32be_after_suspend() {
+        let transport = FakeTransport::new(vec![
+            ok(&[]),
+            ok(&[0x61]),
+            ok(&[]),
+            ok(&[0x00, 0x01, 0x02, 0x03]),
+        ]);
+        let mut session = ServiceSession::new(transport);
+        let count = session.read_shutter_count(0x48).unwrap();
+        assert_eq!(count, 0x0001_0203);
+        let requests = session.transport.requests.borrow();
+        assert_eq!(requests[0].opcode, OP_EEPROM_QUEUE);
+        assert_eq!(requests[0].parameters, [0, 2, 0]);
+        assert_eq!(requests[0].data, [0x53, 0x53]);
+        assert_eq!(requests[1].opcode, OP_EEPROM_RESULT);
+        assert_eq!(requests[2].opcode, OP_EEPROM_QUEUE);
+        assert_eq!(requests[2].parameters, [0, 5, 0]);
+        assert_eq!(requests[2].data, [0x41, 0x55, 0x00, 0x48, 0x04]);
+        assert_eq!(requests[3].opcode, OP_EEPROM_RESULT);
+        assert_eq!(requests[3].parameters, [0, 4, 0]);
     }
 
     #[test]

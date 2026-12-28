@@ -39,6 +39,9 @@ pub struct ModelProfile {
     pub features: HashMap<String, bool>,
     #[serde(default)]
     pub af_fine_tune: Option<AfFineTuneProfile>,
+    /// Sub-controller EEPROM address of the u32be lifetime shutter counter.
+    #[serde(default)]
+    pub shutter_count_address: Option<u32>,
 }
 
 impl ModelProfile {
@@ -77,6 +80,13 @@ impl ModelProfile {
                     region.name
                 )));
             }
+        }
+        if let Some(address) = self.shutter_count_address
+            && address > 0xFFFF
+        {
+            return Err(ProfileError::Invalid(format!(
+                "shutter_count_address 0x{address:X} exceeds the 16-bit EEPROM address space"
+            )));
         }
         if let Some(af) = &self.af_fine_tune {
             if af.min > af.max {
@@ -289,6 +299,7 @@ mod tests {
             memory_regions: Vec::new(),
             features: HashMap::from([("user_assisted_af".to_owned(), true)]),
             af_fine_tune: None,
+            shutter_count_address: None,
         }
     }
 
