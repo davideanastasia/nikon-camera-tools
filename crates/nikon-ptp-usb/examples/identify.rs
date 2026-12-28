@@ -1,6 +1,7 @@
 //! Read-only hardware probe: opens a PTP session on the first connected
 //! body, enters and exits service mode, and prints raw identification
 //! responses. Sends no memory reads or writes.
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
 use nikon_ptp_core::{
     OP_ENTER_SERVICE, OP_EXIT_SERVICE, OP_GET_DEVICE_INFO_MTP, OP_GET_FIRMWARE_VERSION,

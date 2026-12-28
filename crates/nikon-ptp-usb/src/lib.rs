@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use rusb::{Context, Device, DeviceHandle, UsbContext};
 
 use nikon_ptp_core::{

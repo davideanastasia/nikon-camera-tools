@@ -103,4 +103,4 @@ Python sharpness/ROI/curve-fit prototype on a fixed image corpus, then a Rust im
 
 - Firmware and service manuals stay outside git (assumed; confirm if different).
 - AF target/lighting and a USB-capture VM are prerequisites for T11 and any traffic sniffing; error-log discovery deliberately uses firmware analysis instead.
-- License remains dual MIT OR Apache-2.0 unless changed.
+- License decided: dual MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`, SPDX headers on all sources).

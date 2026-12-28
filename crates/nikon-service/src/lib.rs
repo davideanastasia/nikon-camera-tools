@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use nikon_ptp_core::{
     OP_ENTER_SERVICE, OP_EXIT_SERVICE, OP_GET_FIRMWARE_VERSION, OP_GET_MODEL, OP_READ_MEM_BLOCK,
     OP_READ_MEM_DIRECT, PtpContainer, PtpError, ResponseCode, Transport,

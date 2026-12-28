@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use binrw::{BinRead, BinWrite};
 
 pub const VENDOR_ID_NIKON: u16 = 0x04B0;
