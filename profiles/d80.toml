@@ -1,0 +1,7 @@
+model = "D80"
+firmware = "1.11"
+usb_pids = [0x0412]
+
+[addresses]
+
+[features]
