@@ -1,6 +1,7 @@
 model = "D800"
 firmware = "1.11"
 usb_pids = [0x042A]
+shutter_count_address = 0x74
 
 [addresses]
 
