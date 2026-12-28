@@ -13,4 +13,20 @@ operation = "fe31"
 address = 0
 length = 128
 
+# Counter candidate fields (verified incrementing per shot batch,
+# persisted across power cycle 2026-12-28):
+#  - FE31 offset 0x10CCC, u32be: 4988 -> 4993 -> 4998 -> 5003 (lifetime shutter counter candidate)
+#  - FE31 offset 0xA934, u32be: 23 -> 28 -> 33 -> 38 (secondary release counter)
+[[memory_regions]]
+name = "stats_block_10cc0"
+operation = "fe31"
+address = 0x10CC0
+length = 32
+
+[[memory_regions]]
+name = "stats_block_a920"
+operation = "fe31"
+address = 0xA920
+length = 32
+
 [features]
