@@ -12,6 +12,21 @@ Build a cross-platform (macOS/Linux/Windows), **model-generic** open implementat
 
 **Reference scope of features** (from commercial tools' Nikon support): read/write calibration data, body & sensor serial, shutter counters, flash counter, error log read/reset, AF shift, factory reset, region/language lock, plus AF Fine-Tune calibration. Prioritize the first five and AF calibration; treat the rest as later.
 
+## Requirements
+
+**Must-have (core purpose: pre-repair diagnostics — reading current camera values):**
+- Read and report, per connected body: model, firmware version, serial number, lifetime shutter/release counter, release-class counters where distinguishable, error-event counter, and any decodable status stamps.
+- All reads must be read-only and safe on any body the user values (no writes on the primary body; writes are a separate gated feature, never a prerequisite for diagnostics).
+- Accurate live values (e.g. D800 shutter total comes from EEPROM `0x74`, not the stale periodic NEF EXIF tag).
+- Work identically from CLI and GUI; per-model support driven by profiles so adding a body needs no code changes.
+
+**Nice-to-have (post-repair / adjustment features):**
+- AF Fine-Tune calibration (also requires external target/tripod/lighting).
+- AF shift adjustment, calibration-data read/write, factory reset, region/language lock, error-log reset.
+- These must never degrade the must-have read path, and every write feature requires donor-body validation, dry-run, backup, and read-back verification first.
+
+**Explicitly out of scope:** firmware flashing over USB, bypassing licensing, use on hardware you don't own.
+
 **Available test bodies:** D800 and D90. The D800 firmware is the first reverse-engineered profile; the D90 is the second profile and the cross-model validation target. Adding any other Nikon body should require only a new profile file (plus model-specific research where needed), not code changes.
 
 **Minimum supported generation: D90-class (Expeed 2 generation) and newer.** Earlier bodies are out of scope and unsupported — including the D80 (investigated 2026-12-28, then dropped: its lifetime shutter total lives behind a different sub-controller packet dialect with no plain storage in B-firmware SDRAM, and it lacks the `FEB1`/`FE34` paths the supported families use). Research notes are retained in `docs/models/d80_1.11.md` for history; there is deliberately no `profiles/d80.toml`, so connecting a D80 reports "no matching profile" rather than guessing.
