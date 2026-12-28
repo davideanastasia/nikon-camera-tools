@@ -6,6 +6,7 @@ use nikon_models::ProfileRegistry;
 
 /// Every command with a GUI counterpart. The parity test below fails CI
 /// if a `nikon_app::Command` variant has no entry here.
+#[cfg_attr(not(test), allow(dead_code))]
 const GUI_COMMANDS: &[Command] = &[Command::Info];
 
 #[derive(Debug, Clone)]
