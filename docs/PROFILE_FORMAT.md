@@ -42,3 +42,7 @@ One profile per model/firmware pair. A firmware update should produce a new file
 ## Genericity
 
 Real model names and constants appear only here, in test fixtures and in `docs/models/`. `tools/check_genericity.py` fails CI if one leaks into `*.rs`.
+
+## Procedure
+
+For the full walkthrough of adding a new camera — identification, counter discovery, verification gates and the PR checklist — see [ADDING_A_BODY.md](ADDING_A_BODY.md).

@@ -5,6 +5,7 @@
 - [ARCHITECTURE.md](ARCHITECTURE.md) — crate boundaries, data flow, genericity rule.
 - [PROTOCOL.md](PROTOCOL.md) — PTP/MTP opcodes, transport, session flow.
 - [PROFILE_FORMAT.md](PROFILE_FORMAT.md) — camera profile TOML schema.
+- [ADDING_A_BODY.md](ADDING_A_BODY.md) — contributor manual: how to add a profile for a new camera.
 - [SAFETY.md](SAFETY.md) — backup, dry-run, write safety, warranty notes.
 - [RESEARCH.md](RESEARCH.md) — sources, verification status, licenses.
 - [DECISIONS.md](DECISIONS.md) — architecture and process decisions.
