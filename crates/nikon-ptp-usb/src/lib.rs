@@ -5,8 +5,6 @@ use nikon_ptp_core::{
     Transport, VENDOR_ID_NIKON,
 };
 
-const BULK_OUT: u8 = 0x01;
-const BULK_IN: u8 = 0x81;
 const INTERFACE: u8 = 0;
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const READ_CHUNK: usize = 64 * 1024;
@@ -40,6 +38,43 @@ pub fn list_devices() -> Result<Vec<DeviceDescriptor>, PtpError> {
 pub struct PtpSession {
     handle: DeviceHandle<Context>,
     transaction_id: u32,
+    bulk_in: u8,
+    bulk_out: u8,
+}
+
+/// Discover bulk IN/OUT endpoint addresses from the device descriptors.
+/// Endpoint addresses vary per model, so they must never be hardcoded.
+fn find_bulk_endpoints(device: &Device<Context>) -> Result<(u8, u8), PtpError> {
+    let descriptor = device.device_descriptor().map_err(transport_error)?;
+    let mut bulk_in = None;
+    let mut bulk_out = None;
+    for index in 0..descriptor.num_configurations() {
+        let config = device.config_descriptor(index).map_err(transport_error)?;
+        for interface in config.interfaces() {
+            for alt in interface.descriptors() {
+                for endpoint in alt.endpoint_descriptors() {
+                    if endpoint.transfer_type() != rusb::TransferType::Bulk {
+                        continue;
+                    }
+                    let address = endpoint.address();
+                    if address & 0x80 != 0 {
+                        bulk_in.get_or_insert(address);
+                    } else {
+                        bulk_out.get_or_insert(address);
+                    }
+                }
+            }
+        }
+        if bulk_in.is_some() && bulk_out.is_some() {
+            break;
+        }
+    }
+    match (bulk_in, bulk_out) {
+        (Some(bulk_in), Some(bulk_out)) => Ok((bulk_in, bulk_out)),
+        _ => Err(PtpError::Transport(
+            "no bulk IN/OUT endpoints found in device descriptors".to_owned(),
+        )),
+    }
 }
 
 impl PtpSession {
@@ -54,7 +89,12 @@ impl PtpSession {
                     && candidate.address() == descriptor.address
             })
             .ok_or_else(|| PtpError::Transport("device no longer present".to_owned()))?;
+        let (bulk_in, bulk_out) = find_bulk_endpoints(&device)?;
         let handle = device.open().map_err(transport_error)?;
+        // Required on some hosts (notably macOS) before transfers work.
+        handle
+            .set_active_configuration(1)
+            .map_err(transport_error)?;
         if let Ok(active) = handle.kernel_driver_active(INTERFACE)
             && active
         {
@@ -66,6 +106,8 @@ impl PtpSession {
         let mut session = Self {
             handle,
             transaction_id: 0,
+            bulk_in,
+            bulk_out,
         };
         session.send(OP_OPEN_SESSION, &[1], &[])?;
         Ok(session)
@@ -113,7 +155,7 @@ impl Transport for PtpSession {
             let mut buffer = vec![0u8; READ_CHUNK];
             let read = self
                 .handle
-                .read_bulk(BULK_IN, &mut buffer, TIMEOUT)
+                .read_bulk(self.bulk_in, &mut buffer, TIMEOUT)
                 .map_err(transport_error)?;
             if read == 0 {
                 return Err(PtpError::UnexpectedEof);
@@ -129,7 +171,7 @@ impl PtpSession {
         while !data.is_empty() {
             let written = self
                 .handle
-                .write_bulk(BULK_OUT, data, TIMEOUT)
+                .write_bulk(self.bulk_out, data, TIMEOUT)
                 .map_err(transport_error)?;
             if written == 0 {
                 return Err(PtpError::UnexpectedEof);

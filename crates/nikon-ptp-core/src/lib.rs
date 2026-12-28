@@ -213,23 +213,56 @@ impl PtpContainer {
     ///
     /// Returns `Ok(None)` when `bytes` holds only a prefix of the declared
     /// container, and `(container, consumed_bytes)` when complete.
+    ///
+    /// Wire note: real cameras send short 12-byte response containers
+    /// (length/kind/opcode/transaction-id, then any response parameters),
+    /// while command containers we emit are padded to 32 bytes. Containers
+    /// declaring at least 32 bytes use the full five-parameter header;
+    /// shorter ones use a 12-byte header with `(length - 12) / 4` parameters
+    /// (capped at five) and the remainder as data.
     pub fn decode_partial(bytes: &[u8]) -> Result<Option<(Self, usize)>, PtpError> {
-        if bytes.len() < CONTAINER_HEADER_SIZE {
+        const BASE_HEADER_SIZE: usize = 12;
+        if bytes.len() < BASE_HEADER_SIZE {
             return Ok(None);
         }
-        let mut cursor = Cursor::new(bytes);
-        let header = PtpHeader::read_le(&mut cursor)?;
-        let declared = header.length as usize;
-        if declared < CONTAINER_HEADER_SIZE {
+        let read_u32 =
+            |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        let read_u16 =
+            |offset: usize| u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
+        let declared = read_u32(0) as usize;
+        if declared < BASE_HEADER_SIZE {
             return Err(PtpError::InvalidLength(declared));
         }
         if bytes.len() < declared {
             return Ok(None);
         }
+        let kind = read_u16(4);
+        // Data-phase containers use a bare 12-byte header on the wire;
+        // responses carry their parameters inline after the 12-byte header.
+        // Padded (>= 32 byte) containers carry five parameter slots.
+        let param_count = if kind == KIND_DATA {
+            0
+        } else if declared >= CONTAINER_HEADER_SIZE {
+            MAX_PARAMETERS
+        } else {
+            ((declared - BASE_HEADER_SIZE) / 4).min(MAX_PARAMETERS)
+        };
+        let mut parameters = [0u32; MAX_PARAMETERS];
+        for (index, slot) in parameters.iter_mut().enumerate().take(param_count) {
+            *slot = read_u32(BASE_HEADER_SIZE + index * 4);
+        }
+        let data_start = BASE_HEADER_SIZE + param_count * 4;
+        let header = PtpHeader {
+            length: declared as u32,
+            kind,
+            opcode: read_u16(6),
+            transaction_id: read_u32(8),
+            parameters,
+        };
         Ok(Some((
             Self {
                 header,
-                data: bytes[CONTAINER_HEADER_SIZE..declared].to_vec(),
+                data: bytes[data_start..declared].to_vec(),
             },
             declared,
         )))
@@ -401,6 +434,38 @@ mod tests {
             PtpContainer::decode(&[0u8; 8]),
             Err(PtpError::InvalidLength(_))
         ));
+    }
+
+    #[test]
+    fn decode_short_response_container() {
+        // 12-byte response as sent by real firmware: length/kind/opcode/txid.
+        let bytes = [
+            0x0C, 0x00, 0x00, 0x00, 0x03, 0x00, 0x05, 0x20, 0x01, 0x00, 0x00, 0x00,
+        ];
+        let container = PtpContainer::decode(&bytes).unwrap();
+        assert_eq!(container.header.kind, KIND_RESPONSE);
+        assert_eq!(
+            container.response_code(),
+            ResponseCode::OperationNotSupported
+        );
+        assert_eq!(container.header.transaction_id, 1);
+        assert!(container.data.is_empty());
+        assert!(PtpContainer::decode_partial(&bytes[..8]).unwrap().is_none());
+    }
+
+    #[test]
+    fn decode_short_data_container() {
+        // Data-phase containers use a bare 12-byte header on the wire.
+        let payload: &[u8] = b"\x64\x00\x06\x00hello";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&((12 + payload.len()) as u32).to_le_bytes());
+        bytes.extend_from_slice(&KIND_DATA.to_le_bytes());
+        bytes.extend_from_slice(&OP_GET_DEVICE_INFO.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(payload);
+        let container = PtpContainer::decode(&bytes).unwrap();
+        assert_eq!(container.header.kind, KIND_DATA);
+        assert_eq!(container.data, payload);
     }
 
     #[test]

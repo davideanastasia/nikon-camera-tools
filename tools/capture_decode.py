@@ -149,10 +149,10 @@ class EndpointStream:
         self.buffer.extend(transfer.data)
 
     def next_container(self) -> bytes | None:
-        if len(self.buffer) < HEADER_SIZE:
+        if len(self.buffer) < 12:
             return None
-        length = HEADER.unpack_from(self.buffer)[0]
-        if length < HEADER_SIZE or length > MAX_CONTAINER:
+        length = struct.unpack_from("<I", self.buffer)[0]
+        if length < 12 or length > MAX_CONTAINER:
             raise ValueError(f"invalid PTP container length {length} on endpoint 0x{self.endpoint:02x}")
         if len(self.buffer) < length:
             return None
@@ -173,7 +173,20 @@ def decode_transfers(transfers: Iterable[Transfer], book: OpcodeBook) -> list[De
     records = []
     request_by_txid: dict[int, int] = {}
     for seq, (ts, endpoint, container) in enumerate(containers, start=1):
-        length, kind, opcode, txid, *params = HEADER.unpack_from(container)
+        length, kind, opcode, txid = struct.unpack_from("<IHHI", container)
+        # Wire framing: data containers use a bare 12-byte header; padded
+        # containers (>= 32 bytes) carry five parameter slots; short
+        # responses carry their parameters inline after the 12-byte header.
+        if kind == 2:
+            params = []
+            data_start = 12
+        elif length >= HEADER_SIZE:
+            params = list(struct.unpack_from("<5I", container, 12))
+            data_start = HEADER_SIZE
+        else:
+            count = min(5, (length - 12) // 4)
+            params = list(struct.unpack_from(f"<{count}I", container, 12)) if count else []
+            data_start = 12 + count * 4
         request_seq = None
         if kind == 1:
             request_by_txid[txid] = seq
@@ -191,8 +204,8 @@ def decode_transfers(transfers: Iterable[Transfer], book: OpcodeBook) -> list[De
                 opcode_name=book.name(kind, opcode),
                 txid=txid,
                 params=list(params),
-                data_hex=container[HEADER_SIZE:length].hex(),
-                data_len=length - HEADER_SIZE,
+                data_hex=container[data_start:length].hex(),
+                data_len=length - data_start,
                 request_seq=request_seq,
             )
         )

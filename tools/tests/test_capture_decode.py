@@ -84,6 +84,16 @@ def test_invalid_length_is_rejected(tmp_path: Path) -> None:
         raise AssertionError("expected ValueError")
 
 
+def test_short_response_container(tmp_path: Path) -> None:
+    raw = struct.pack("<IHHI", 12, 3, 0x2005, 1)
+    path = fixture(tmp_path, [(0.0, 0x81, raw)])
+    records = decode_transfers(transfers_from_fixture(path), OPCODES)
+    assert len(records) == 1
+    assert records[0].opcode_name == "OperationNotSupported"
+    assert records[0].data_len == 0
+    assert records[0].params == []
+
+
 def test_cli_writes_jsonl(tmp_path: Path) -> None:
     path = fixture(tmp_path, [(0.0, 0x01, container(1, 0xFC01, 1))])
     out = tmp_path / "decoded.jsonl"

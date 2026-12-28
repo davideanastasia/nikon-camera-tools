@@ -2,9 +2,9 @@
 
 ## Transport
 
-Nikon bodies in PTP mode enumerate with USB vendor ID `0x04B0`, interface class 6 (Imaging), subclass 1 (Still Image Capture), protocol 1 (PTP/PIMA 15740). Known endpoints: bulk IN `0x81`, bulk OUT `0x01`, interrupt IN `0x82`. Product IDs are per-model profile data: D800 `0x042A`, D90 `0x0421` (verified from public camera tables).
+Nikon bodies in PTP mode enumerate with USB vendor ID `0x04B0`, interface class 6 (Imaging), subclass 1 (Still Image Capture), protocol 1 (PTP/PIMA 15740). Endpoint addresses vary per model (bulk OUT is `0x01` on the D800 but `0x02` on the D90; bulk IN `0x81`; interrupt IN `0x82`/`0x83`) — the transport discovers them from descriptors at runtime and must never hardcode them. Product IDs are per-model profile data: D800 `0x042A`, D90 `0x0421` (verified from public camera tables and live enumeration).
 
-**Open question:** whether Nikon vendor operations travel as PTP operation containers over the bulk pipe (current hypothesis, because the interface is class 6/protocol 1) or as MTP-style control-endpoint vendor requests. The Python capture decoder exists to settle this from captures; no write path is enabled until it is resolved.
+**Open question:** whether Nikon vendor operations travel as PTP operation containers over the bulk pipe (current hypothesis, because the interface is class 6/protocol 1) or as MTP-style control-endpoint vendor requests. The Python capture decoder exists to settle this from captures; no write path is enabled until it is resolved. Live result so far (D90): vendor identification opcodes `0xFE01`/`0xFE02` return OperationNotSupported and `0xFC01` returns ParameterNotSupported with no parameters — see `docs/models/d90_1.01.md`.
 
 ## PTP container
 
@@ -19,6 +19,8 @@ Nikon bodies in PTP mode enumerate with USB vendor ID `0x04B0`, interface class 
 | 12 | 20 | five `u32` parameters (unused ones zero) |
 
 A transaction is command → optional data phase → response. Responses are matched by transaction ID. `0x2001` means OK.
+
+**Wire framing (verified live on a D90):** response and data containers use bare 12-byte headers (length/kind/opcode/transaction-id); responses carry any parameters inline after that header. Command containers padded to 32 bytes are accepted by the camera. Decoders in Rust and Python implement this kind-aware framing.
 
 ## Opcodes
 
