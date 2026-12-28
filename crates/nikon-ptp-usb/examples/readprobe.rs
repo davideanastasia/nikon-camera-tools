@@ -65,6 +65,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if op == "eepromread" {
+        // Optional suspend prelude: queue [0x53, 0x53], read 1-byte result.
+        match session.send(0xFDB2, &[0, 2, 0], &[0x53, 0x53]) {
+            Ok(resp) => println!("FDB2 suspend queue: {}", resp.response_code()),
+            Err(error) => println!("FDB2 suspend queue: ERROR {error}"),
+        }
+        match session.send(OP_EEPROM_READ, &[0, 1, 0], &[]) {
+            Ok(resp) => println!(
+                "FEB2 suspend result: {} data={}",
+                resp.response_code(),
+                resp.data
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            ),
+            Err(error) => println!("FEB2 suspend: ERROR {error}"),
+        }
         // Queue an EEPROM-read command (reference protocol): command packet
         // [0x41, 0x55, addr_hi, addr_lo, len] sent as the FDB2 data phase,
         // then read the result buffer via FEB2.
