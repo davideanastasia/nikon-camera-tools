@@ -1822,6 +1822,7 @@ dependencies = [
  "nikon-models",
  "nikon-ptp-core",
  "nikon-ptp-usb",
+ "nikon-service",
  "serde",
  "strum",
  "thiserror 2.0.21",

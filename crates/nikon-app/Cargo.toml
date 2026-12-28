@@ -10,6 +10,7 @@ clap.workspace = true
 nikon-models.workspace = true
 nikon-ptp-usb.workspace = true
 nikon-ptp-core.workspace = true
+nikon-service.workspace = true
 serde.workspace = true
 strum.workspace = true
 thiserror.workspace = true

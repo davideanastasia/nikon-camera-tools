@@ -7,6 +7,8 @@ use nikon_ptp_core::{
 #[cfg(feature = "unsafe-writes")]
 use nikon_ptp_core::{OP_WRITE_MEM_BLOCK, OP_WRITE_MEM_DIRECT};
 
+const CHUNK_SIZE: u32 = 0x800;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
     #[error(transparent)]
@@ -55,30 +57,36 @@ impl<T: Transport> ServiceSession<T> {
         Ok(response.data)
     }
 
-    pub fn read_mem_block(
-        &mut self,
-        base: u32,
-        offset: u32,
-        length: u32,
-    ) -> Result<Vec<u8>, ServiceError> {
-        let response = self.exchange(OP_READ_MEM_BLOCK, &[base, offset, length], &[])?;
-        Ok(response.data)
+    /// Read via the block operation: `offset` is relative to the model's
+    /// base pointer (callers compute `address - base`). Transfers are
+    /// chunked at 0x800 bytes, matching the firmware handler's buffer.
+    pub fn read_mem_block(&mut self, offset: u32, length: u32) -> Result<Vec<u8>, ServiceError> {
+        let mut data = Vec::with_capacity(length as usize);
+        let mut done = 0u32;
+        while done < length {
+            let chunk = (length - done).min(CHUNK_SIZE);
+            let response = self.exchange(OP_READ_MEM_BLOCK, &[offset + done, chunk, 0], &[])?;
+            data.extend_from_slice(&response.data);
+            done += chunk;
+        }
+        Ok(data)
     }
 
     #[cfg(feature = "unsafe-writes")]
     pub fn write_mem_direct(&mut self, address: u32, data: &[u8]) -> Result<(), ServiceError> {
-        self.exchange(OP_WRITE_MEM_DIRECT, &[address], data)?;
+        self.exchange(OP_WRITE_MEM_DIRECT, &[address, data.len() as u32, 0], data)?;
         Ok(())
     }
 
     #[cfg(feature = "unsafe-writes")]
-    pub fn write_mem_block(
-        &mut self,
-        base: u32,
-        offset: u32,
-        data: &[u8],
-    ) -> Result<(), ServiceError> {
-        self.exchange(OP_WRITE_MEM_BLOCK, &[base, offset], data)?;
+    pub fn write_mem_block(&mut self, offset: u32, data: &[u8]) -> Result<(), ServiceError> {
+        for (done, chunk) in data.chunks(CHUNK_SIZE as usize).enumerate() {
+            self.exchange(
+                OP_WRITE_MEM_BLOCK,
+                &[offset + (done as u32) * CHUNK_SIZE, chunk.len() as u32, 0],
+                chunk,
+            )?;
+        }
         Ok(())
     }
 
@@ -196,6 +204,21 @@ mod tests {
             session.transport.requests.borrow()[0].parameters,
             [0x1000, 2, 0]
         );
+    }
+
+    #[test]
+    fn read_mem_block_chunks_at_0x800() {
+        let first = vec![0xAAu8; 0x800];
+        let second = vec![0xBBu8; 0x100];
+        let transport = FakeTransport::new(vec![ok(&first), ok(&second)]);
+        let mut session = ServiceSession::new(transport);
+        let data = session.read_mem_block(0x40, 0x900).unwrap();
+        assert_eq!(data.len(), 0x900);
+        assert_eq!(data[0x800], 0xBB);
+        let requests = session.transport.requests.borrow();
+        assert_eq!(requests[0].opcode, OP_READ_MEM_BLOCK);
+        assert_eq!(requests[0].parameters, [0x40, 0x800, 0]);
+        assert_eq!(requests[1].parameters, [0x840, 0x100, 0]);
     }
 
     #[test]

@@ -15,6 +15,17 @@ pub struct AfFineTuneProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct MemoryRegion {
+    pub name: String,
+    /// Read operation: `"fe31"` (base-relative) or `"fe34"` (absolute).
+    pub operation: String,
+    /// Absolute address for `fe34`, base-relative offset for `fe31`.
+    pub address: u32,
+    pub length: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelProfile {
     pub model: String,
     pub firmware: String,
@@ -22,6 +33,8 @@ pub struct ModelProfile {
     pub usb_pids: Vec<u16>,
     #[serde(default)]
     pub addresses: HashMap<String, u32>,
+    #[serde(default)]
+    pub memory_regions: Vec<MemoryRegion>,
     #[serde(default)]
     pub features: HashMap<String, bool>,
     #[serde(default)]
@@ -43,6 +56,25 @@ impl ModelProfile {
             if !seen.insert(*pid) {
                 return Err(ProfileError::Invalid(format!(
                     "duplicate USB product ID 0x{pid:04X}"
+                )));
+            }
+        }
+        for region in &self.memory_regions {
+            if region.name.trim().is_empty() {
+                return Err(ProfileError::Invalid(
+                    "memory region name must not be empty".to_owned(),
+                ));
+            }
+            if region.operation != "fe31" && region.operation != "fe34" {
+                return Err(ProfileError::Invalid(format!(
+                    "memory region {} has unsupported operation {:?}",
+                    region.name, region.operation
+                )));
+            }
+            if region.length == 0 {
+                return Err(ProfileError::Invalid(format!(
+                    "memory region {} has length 0",
+                    region.name
                 )));
             }
         }
@@ -254,6 +286,7 @@ mod tests {
             firmware: "0.00".to_owned(),
             usb_pids: vec![0x1234],
             addresses: HashMap::new(),
+            memory_regions: Vec::new(),
             features: HashMap::from([("user_assisted_af".to_owned(), true)]),
             af_fine_tune: None,
         }
@@ -287,6 +320,15 @@ mod tests {
             user_assisted: true,
         });
         assert!(bad_range.validate().is_err());
+
+        let mut bad_region = test_profile();
+        bad_region.memory_regions.push(MemoryRegion {
+            name: "x".to_owned(),
+            operation: "feb1".to_owned(),
+            address: 0,
+            length: 16,
+        });
+        assert!(bad_region.validate().is_err());
         assert!(test_profile().validate().is_ok());
     }
 

@@ -4,4 +4,13 @@ usb_pids = [0x0412]
 
 [addresses]
 
+# Verified live 2026-12-28: FE31 read at offset 0 returns a stable
+# 128-byte settings block (identical across repeated reads).
+# Block identity not yet confirmed against firmware analysis.
+[[memory_regions]]
+name = "unknown_block_0"
+operation = "fe31"
+address = 0
+length = 128
+
 [features]

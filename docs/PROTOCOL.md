@@ -32,8 +32,9 @@ A transaction is command → optional data phase → response. Responses are mat
 | `0x1010` | `InitiateCapture` | Standard capture trigger |
 | `0xFC01` / `0xFC02` | `ENTER_SERVICE` / `EXIT_SERVICE` | Parameters `[0, 0, 0]`; `0x201E` also accepted on entry (verified live) |
 | `0xFE01` / `0xFE02` | firmware version / model identification | Parameters `[0, capacity, 0]`, data buffer (verified live on D800 and D90) |
-| `0xFE31` / `0xFD31` | `READ_MEM_BLOCK` / `WRITE_MEM_BLOCK` | Access via base pointer + offset |
-| `0xFE34` / `0xFD34` | `READ_MEM_DIRECT` / `WRITE_MEM_DIRECT` | Access via absolute address |
+| `0xFE31` / `0xFD31` | `READ_MEM_BLOCK` / `WRITE_MEM_BLOCK` | Parameters `[offset_from_base, length, 0]`, chunked at `0x800` bytes (verified live on D80) |
+| `0xFE34` / `0xFD34` | `READ_MEM_DIRECT` / `WRITE_MEM_DIRECT` | Parameters `[address, length, 0]`; unsupported on D80 (`0x2005`), unverified elsewhere |
+| `0xFEB1` | set dump (FR-generation) | Unsupported on D80 (`0x2005`) |
 
 The authoritative, growing list lives in `tools/opcodes.yaml`; capture decoding annotates records with names from it.
 

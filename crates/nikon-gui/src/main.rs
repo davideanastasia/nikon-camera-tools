@@ -9,11 +9,12 @@ use nikon_models::ProfileRegistry;
 /// Every command with a GUI counterpart. The parity test below fails CI
 /// if a `nikon_app::Command` variant has no entry here.
 #[cfg_attr(not(test), allow(dead_code))]
-const GUI_COMMANDS: &[Command] = &[Command::Info];
+const GUI_COMMANDS: &[Command] = &[Command::Info, Command::DumpAll { out: None }];
 
 #[derive(Debug, Clone)]
 enum Message {
     Refresh,
+    DumpAll,
 }
 
 #[derive(Default)]
@@ -27,16 +28,19 @@ fn load_app() -> Result<App, String> {
         .map_err(|error| error.to_string())
 }
 
+fn run(command: Command, state: &mut State) {
+    state.lines = match load_app() {
+        Ok(app) => app
+            .execute(command)
+            .unwrap_or_else(|error| vec![error.to_string()]),
+        Err(error) => vec![format!("failed to load profiles: {error}")],
+    };
+}
+
 fn update(state: &mut State, message: Message) {
     match message {
-        Message::Refresh => {
-            state.lines = match load_app() {
-                Ok(app) => app
-                    .execute(Command::Info)
-                    .unwrap_or_else(|error| vec![error.to_string()]),
-                Err(error) => vec![format!("failed to load profiles: {error}")],
-            };
-        }
+        Message::Refresh => run(Command::Info, state),
+        Message::DumpAll => run(Command::DumpAll { out: None }, state),
     }
 }
 
@@ -48,7 +52,8 @@ fn view(state: &State) -> Column<'_, Message> {
         .collect::<Vec<_>>();
     column![
         text("Nikon Service Tool"),
-        button("Refresh").on_press(Message::Refresh)
+        button("Refresh").on_press(Message::Refresh),
+        button("Dump All").on_press(Message::DumpAll)
     ]
     .push(Column::with_children(entries))
 }

@@ -69,6 +69,8 @@ Wire `identify`, `enter_service`, `read_mem_direct`, `read_mem_block` with profi
 
 **Exit:** identical dumps on repeated reads on both bodies.
 
+**Status:** partially done (D80). Service reads now use the verified shapes: `FE31 [offset, len, 0]` chunked at `0x800`, `FE34 [addr, len, 0]`. On the D80, `FE34` and `FEB1` return OperationNotSupported while `FE31` reads work; offset 0 yields a stable 128-byte block (identical FNV-1a across runs), recorded as `unknown_block_0` in `profiles/d80.toml`. New `Command::DumpAll` (CLI `dump-all` + GUI button, parity-tested) writes profile regions to `backups/<model>_<serial>/<timestamp>/<region>.bin`. Legacy XOR decryption of the D80 B firmware remains unsolved (Gen2/reference XOR both produce scrambled output) — the dispatcher hunt and named regions (Set04, EEPROM, counters, error log) are still open, as is any D800/D90 memory read.
+
 ## T7 — Calibration data model
 
 `binrw` structs generated from profile block schemas; checksum verification; parse/serialize round-trip tests.

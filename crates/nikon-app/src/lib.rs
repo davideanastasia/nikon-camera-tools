@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::path::PathBuf;
+
 use clap::Subcommand;
 use strum::IntoEnumIterator;
 
 use nikon_models::{ModelProfile, ProfileMatch, ProfileRegistry};
 use nikon_ptp_core::{DeviceInfo, OP_GET_DEVICE_INFO_MTP, PtpError, Transport};
+use nikon_service::{ServiceError, ServiceSession};
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand, strum::EnumIter)]
 pub enum Command {
     Info,
+    /// Dump all profile memory regions to `out` (default: `backups/<model>_<serial>/<timestamp>/`).
+    DumpAll {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,10 +29,14 @@ pub enum Progress {
 pub enum AppError {
     #[error(transparent)]
     Ptp(#[from] PtpError),
+    #[error(transparent)]
+    Service(#[from] ServiceError),
     #[error("feature not implemented yet: {0}")]
     NotImplemented(String),
     #[error("no profile matches the connected body")]
     NoProfile,
+    #[error("io error: {0}")]
+    Io(String),
 }
 
 pub struct App {
@@ -133,6 +145,88 @@ impl App {
     pub fn execute(&self, command: Command) -> Result<Vec<String>, AppError> {
         match command {
             Command::Info => self.info(),
+            Command::DumpAll { out } => self.dump_all(out),
         }
     }
+
+    /// Read-only dump of every region in the matched profile to disk.
+    pub fn dump_all(&self, out: Option<PathBuf>) -> Result<Vec<String>, AppError> {
+        let mut lines = Vec::new();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        for device in nikon_ptp_usb::list_devices()? {
+            let identity = Self::probe_device_info(device);
+            let (model, firmware, serial) = match &identity {
+                Some(info) => (
+                    Some(info.model.as_str()),
+                    Some(info.device_version.as_str()),
+                    info.serial_number.clone(),
+                ),
+                None => (None, None, "unknown".to_owned()),
+            };
+            let matched = match self.select_profile(device.product_id, model, firmware) {
+                Ok(matched) => matched,
+                Err(AppError::NoProfile) => {
+                    lines.push(format!(
+                        "pid 0x{:04X}: no matching profile, skipping",
+                        device.product_id
+                    ));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if matched.profile.memory_regions.is_empty() {
+                lines.push(format!(
+                    "{}: profile has no memory regions to dump",
+                    matched.profile.model
+                ));
+                continue;
+            }
+            let dir = out.clone().unwrap_or_else(|| {
+                PathBuf::from("backups")
+                    .join(format!("{}_{}", matched.profile.model, serial))
+                    .join(stamp.to_string())
+            });
+            std::fs::create_dir_all(&dir).map_err(|error| AppError::Io(error.to_string()))?;
+
+            let transport = nikon_ptp_usb::PtpSession::open(device)?;
+            let mut session = ServiceSession::new(transport);
+            session.enter_service()?;
+            for region in &matched.profile.memory_regions {
+                let data = match region.operation.as_str() {
+                    "fe31" => session.read_mem_block(region.address, region.length)?,
+                    "fe34" => session.read_mem_direct(region.address, region.length)?,
+                    other => {
+                        return Err(AppError::NotImplemented(format!(
+                            "region operation {other}"
+                        )));
+                    }
+                };
+                let path = dir.join(format!("{}.bin", region.name));
+                std::fs::write(&path, &data).map_err(|error| AppError::Io(error.to_string()))?;
+                lines.push(format!(
+                    "{}: {} ({} bytes, fnv1a={:016x}) -> {}",
+                    matched.profile.model,
+                    region.name,
+                    data.len(),
+                    fnv1a(&data),
+                    path.display()
+                ));
+            }
+            session.exit_service()?;
+            lines.push(format!("{}: service mode exited", matched.profile.model));
+        }
+        Ok(lines)
+    }
+}
+
+fn fnv1a(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in data {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }

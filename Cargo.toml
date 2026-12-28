@@ -31,4 +31,5 @@ tracing-subscriber = "0.3"
 nikon-ptp-core = { path = "crates/nikon-ptp-core" }
 nikon-ptp-usb = { path = "crates/nikon-ptp-usb" }
 nikon-models = { path = "crates/nikon-models" }
+nikon-service = { path = "crates/nikon-service" }
 nikon-app = { path = "crates/nikon-app" }
