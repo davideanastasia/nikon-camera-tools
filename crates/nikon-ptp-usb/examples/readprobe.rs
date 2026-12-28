@@ -36,6 +36,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let enter = session.send(OP_ENTER_SERVICE, &[0, 0, 0], &[])?;
     println!("ENTER_SERVICE: {}", enter.response_code());
 
+    if op == "shutter94" {
+        // Generic memory-read family probe (subcode 0xF046 = shutter total
+        // record on newer bodies; documented in NijiN wire facts).
+        match session.send(0x94FF, &[0xF046, 8, 4, 0, 0], &[]) {
+            Ok(response) => {
+                println!(
+                    "SHUTTER94: response={} data_len={} data_hex={}",
+                    response.response_code(),
+                    response.data.len(),
+                    response
+                        .data
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                );
+                if response.data.len() >= 12 {
+                    let value = u32::from_le_bytes(response.data[8..12].try_into().unwrap());
+                    println!("u32le@8 = {value}");
+                }
+            }
+            Err(error) => println!("SHUTTER94 ERROR {error}"),
+        }
+        let exit = session.send(OP_EXIT_SERVICE, &[0, 0, 0], &[])?;
+        println!("EXIT_SERVICE: {}", exit.response_code());
+        let _ = session.close();
+        return Ok(());
+    }
+
     if op == "eepromread" {
         // Queue an EEPROM-read command (reference protocol): command packet
         // [0x41, 0x55, addr_hi, addr_lo, len] sent as the FDB2 data phase,
