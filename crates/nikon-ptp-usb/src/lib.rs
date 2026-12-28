@@ -162,9 +162,16 @@ impl PtpSession {
         data: &[u8],
     ) -> Result<PtpContainer, PtpError> {
         let transaction_id = self.next_transaction_id();
-        let request = PtpContainer::command(opcode, transaction_id, parameters)?.with_data(data);
-        let encoded = request.encode()?;
-        self.write_all(&encoded)?;
+        let request = PtpContainer::command(opcode, transaction_id, parameters)?;
+        self.write_all(&request.encode()?)?;
+        if !data.is_empty() {
+            // Host-to-camera data phases travel in their own container
+            // (kind 2, bare 12-byte header), not appended to the command.
+            let mut data_container =
+                PtpContainer::with_params(nikon_ptp_core::KIND_DATA, 0, transaction_id, &[])?;
+            data_container = data_container.with_data(data);
+            self.write_all(&data_container.encode()?)?;
+        }
 
         let mut stream = ContainerStream::new();
         let mut assembler = ResponseAssembler::new(transaction_id);

@@ -8,6 +8,8 @@ use nikon_ptp_core::{
 
 /// Set-dump operation used by FR-generation bodies (research-derived).
 const OP_DUMP_SET: u16 = 0xFEB1;
+/// EEPROM-read operation paired with the FDB2 command channel on some bodies.
+const OP_EEPROM_READ: u16 = 0xFEB2;
 use nikon_ptp_usb::{PtpSession, list_devices};
 
 fn parse_u32(text: &str) -> u32 {
@@ -34,9 +36,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let enter = session.send(OP_ENTER_SERVICE, &[0, 0, 0], &[])?;
     println!("ENTER_SERVICE: {}", enter.response_code());
 
+    if op == "eepromread" {
+        // Queue an EEPROM-read command (reference protocol): command packet
+        // [0x41, 0x55, addr_hi, addr_lo, len] sent as the FDB2 data phase,
+        // then read the result buffer via FEB2.
+        let packet = [
+            0x41,
+            0x55,
+            ((addr >> 8) & 0xFF) as u8,
+            (addr & 0xFF) as u8,
+            len as u8,
+        ];
+        match session.send(0xFDB2, &[0, packet.len() as u32, 0], &packet) {
+            Ok(resp) => println!("FDB2 queue: {}", resp.response_code()),
+            Err(error) => println!("FDB2 queue: ERROR {error}"),
+        }
+        match session.send(OP_EEPROM_READ, &[0, len, 0], &[]) {
+            Ok(response) => {
+                println!(
+                    "EEPROMREAD addr=0x{addr:04X} len={len}: response={} data_len={}",
+                    response.response_code(),
+                    response.data.len()
+                );
+                println!(
+                    "data_hex={}",
+                    response
+                        .data
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                );
+            }
+            Err(error) => println!("EEPROMREAD ERROR {error}"),
+        }
+        let exit = session.send(OP_EXIT_SERVICE, &[0, 0, 0], &[])?;
+        println!("EXIT_SERVICE: {}", exit.response_code());
+        let _ = session.close();
+        return Ok(());
+    }
+
     let opcode = match op.as_str() {
         "fe31" => OP_READ_MEM_BLOCK,
         "feb1" => OP_DUMP_SET,
+        "feb2" => OP_EEPROM_READ,
         _ => OP_READ_MEM_DIRECT,
     };
     match session.send(opcode, &[addr, len, 0], &[]) {

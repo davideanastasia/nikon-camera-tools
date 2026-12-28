@@ -20,7 +20,7 @@ Nikon bodies in PTP mode enumerate with USB vendor ID `0x04B0`, interface class 
 
 A transaction is command → optional data phase → response. Responses are matched by transaction ID. `0x2001` means OK.
 
-**Wire framing (verified live on a D90):** response and data containers use bare 12-byte headers (length/kind/opcode/transaction-id); responses carry any parameters inline after that header. Command containers padded to 32 bytes are accepted by the camera. Decoders in Rust and Python implement this kind-aware framing.
+**Wire framing (verified live on a D90):** response and data containers use bare 12-byte headers (length/kind/opcode/transaction-id); responses carry any parameters inline after that header. Command containers padded to 32 bytes are accepted by the camera. Decoders in Rust and Python implement this kind-aware framing. Host-to-camera data phases are separate kind-2 containers (bare 12-byte header + payload) following the command container — appending payload to the command container is rejected (`0x2006`) by write-style operations such as `FDB2`.
 
 ## Opcodes
 
@@ -35,6 +35,7 @@ A transaction is command → optional data phase → response. Responses are mat
 | `0xFE31` / `0xFD31` | `READ_MEM_BLOCK` / `WRITE_MEM_BLOCK` | Parameters `[offset_from_base, length, 0]`, chunked at `0x800` bytes (verified live on D80) |
 | `0xFE34` / `0xFD34` | `READ_MEM_DIRECT` / `WRITE_MEM_DIRECT` | Parameters `[address, length, 0]`; unsupported on D80 (`0x2005`), unverified elsewhere |
 | `0xFEB1` | set dump (FR-generation) | Unsupported on D80 (`0x2005`) |
+| `0xFDB2` / `0xFEB2` | sub-controller command queue / result read | `FDB2` expects a 12-byte packet header (byte-swapped length; word at +4 == `0x200`) copied to `0x87DE3954` and forwarded to the H8S sub-controller; the reference Tmp19 command bytes (`0x41 0x55`…) are accepted as a queue but produce an all-zero result buffer on D80. Host data phases must be sent as separate kind-2 containers (transport fixed accordingly). |
 
 The authoritative, growing list lives in `tools/opcodes.yaml`; capture decoding annotates records with names from it.
 
