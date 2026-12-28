@@ -448,11 +448,11 @@ mod tests {
         assert_eq!(timestamp, [0xaa, 0xbb, 0xcc]);
         let requests = session.transport.requests.borrow();
         assert_eq!(requests.len(), 18);
-        for index in [5, 11, 17] {
-            assert_eq!(requests[index].opcode, OP_EEPROM_QUEUE);
-            assert_eq!(requests[index].data, [0x51, 0x51]);
-            assert_eq!(requests[index + 1].opcode, OP_EEPROM_RESULT);
-            assert_eq!(requests[index + 1].parameters, [0, 1, 0]);
+        for (queue_index, result_index) in [(4, 5), (10, 11), (16, 17)] {
+            assert_eq!(requests[queue_index].opcode, OP_EEPROM_QUEUE);
+            assert_eq!(requests[queue_index].data, [0x51, 0x51]);
+            assert_eq!(requests[result_index].opcode, OP_EEPROM_RESULT);
+            assert_eq!(requests[result_index].parameters, [0, 1, 0]);
         }
     }
 
