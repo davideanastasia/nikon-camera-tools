@@ -134,6 +134,17 @@ pub fn normalize_identity(value: &str) -> String {
     {
         text = rest.to_owned();
     }
+    // Terse service firmware codes from FE01 look like "111b"/"222c":
+    // three digits (major.minor-tens) plus an optional build letter.
+    // Normalize to dotted form "1.11"/"2.22" for comparison with profiles.
+    let digits: String = text.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    let suffix = &text[digits.len()..];
+    if digits.len() == 3 && suffix.chars().all(|ch| ch.is_ascii_alphabetic()) {
+        let mut chars = digits.chars();
+        let major = chars.next().unwrap();
+        let minor: String = chars.collect();
+        return format!("{major}.{minor}");
+    }
     text.trim().to_owned()
 }
 
@@ -394,5 +405,10 @@ mod tests {
         assert_eq!(normalize_identity("Ver.2.01a"), "2.01a");
         assert_eq!(normalize_identity("v3.11"), "3.11");
         assert_eq!(normalize_identity("  Version 2.0 "), "2.0");
+        // Terse FE01-style codes: three digits + optional build letter.
+        assert_eq!(normalize_identity("222c"), "2.22");
+        assert_eq!(normalize_identity("222"), "2.22");
+        // Dotted forms are untouched.
+        assert_eq!(normalize_identity("2.22"), "2.22");
     }
 }
