@@ -1,5 +1,3 @@
-use std::io::Cursor;
-
 use binrw::{BinRead, BinWrite};
 
 pub const VENDOR_ID_NIKON: u16 = 0x04B0;
@@ -11,15 +9,16 @@ pub const KIND_DATA: u16 = 0x0002;
 pub const KIND_RESPONSE: u16 = 0x0003;
 pub const KIND_EVENT: u16 = 0x0004;
 
-pub const OP_GET_DEVICE_INFO: u16 = 0x0001;
+pub const OP_GET_DEVICE_INFO: u16 = 0x1001;
 pub const OP_GET_DEVICE_INFO_MTP: u16 = 0x1001;
-pub const OP_OPEN_SESSION: u16 = 0x0002;
-pub const OP_CLOSE_SESSION: u16 = 0x0003;
-pub const OP_GET_DEVICE_PROP_DESC: u16 = 0x0015;
-pub const OP_GET_DEVICE_PROP_VALUE: u16 = 0x0016;
-pub const OP_SET_DEVICE_PROP_VALUE: u16 = 0x0017;
-pub const OP_INITIATE_CAPTURE: u16 = 0x001D;
+pub const OP_OPEN_SESSION: u16 = 0x1002;
+pub const OP_CLOSE_SESSION: u16 = 0x1003;
+pub const OP_GET_DEVICE_PROP_DESC: u16 = 0x1014;
+pub const OP_GET_DEVICE_PROP_VALUE: u16 = 0x1015;
+pub const OP_SET_DEVICE_PROP_VALUE: u16 = 0x1016;
+pub const OP_INITIATE_CAPTURE: u16 = 0x1010;
 pub const OP_ENTER_SERVICE: u16 = 0xFC01;
+pub const OP_EXIT_SERVICE: u16 = 0xFC02;
 pub const OP_GET_FIRMWARE_VERSION: u16 = 0xFE01;
 pub const OP_GET_MODEL: u16 = 0xFE02;
 pub const OP_READ_MEM_BLOCK: u16 = 0xFE31;
@@ -121,6 +120,11 @@ pub struct PtpHeader {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PtpContainer {
     pub header: PtpHeader,
+    /// Number of leading parameter slots actually present on the wire.
+    /// Cameras reject command containers whose declared length carries
+    /// extra padded parameter slots beyond the operation's parameters,
+    /// so encoding must emit exactly this many.
+    pub param_count: u8,
     pub data: Vec<u8>,
 }
 
@@ -159,11 +163,14 @@ impl PtpContainer {
                 transaction_id,
                 parameters,
             },
+            param_count: MAX_PARAMETERS as u8,
             data: Vec::new(),
         }
     }
 
-    /// Build a container from a slice of parameters, zero-padded to five slots.
+    /// Build a container from a slice of parameters. The slice length is
+    /// recorded as `param_count` and used as the on-wire parameter count;
+    /// remaining header slots are zero-filled in memory only.
     pub fn with_params(
         kind: u16,
         opcode: u16,
@@ -175,7 +182,10 @@ impl PtpContainer {
         }
         let mut slots = [0u32; MAX_PARAMETERS];
         slots[..parameters.len()].copy_from_slice(parameters);
-        Ok(Self::new(kind, opcode, transaction_id, slots))
+        let mut container = Self::new(kind, opcode, transaction_id, slots);
+        container.param_count = parameters.len() as u8;
+        container.update_length();
+        Ok(container)
     }
 
     pub fn command(opcode: u16, transaction_id: u32, parameters: &[u32]) -> Result<Self, PtpError> {
@@ -189,13 +199,24 @@ impl PtpContainer {
     }
 
     fn update_length(&mut self) {
-        self.header.length = (CONTAINER_HEADER_SIZE + self.data.len()) as u32;
+        self.header.length = (12 + self.param_count as usize * 4 + self.data.len()) as u32;
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, PtpError> {
-        let mut cursor = Cursor::new(Vec::with_capacity(self.header.length as usize));
-        self.header.write_le(&mut cursor)?;
-        let mut bytes = cursor.into_inner();
+        let declared = (12 + self.param_count as usize * 4 + self.data.len()) as u32;
+        let mut bytes = Vec::with_capacity(declared as usize);
+        bytes.extend_from_slice(&declared.to_le_bytes());
+        bytes.extend_from_slice(&self.header.kind.to_le_bytes());
+        bytes.extend_from_slice(&self.header.opcode.to_le_bytes());
+        bytes.extend_from_slice(&self.header.transaction_id.to_le_bytes());
+        for slot in self
+            .header
+            .parameters
+            .iter()
+            .take(self.param_count as usize)
+        {
+            bytes.extend_from_slice(&slot.to_le_bytes());
+        }
         bytes.extend_from_slice(&self.data);
         Ok(bytes)
     }
@@ -216,9 +237,10 @@ impl PtpContainer {
     ///
     /// Wire note: real cameras send short 12-byte response containers
     /// (length/kind/opcode/transaction-id, then any response parameters),
-    /// while command containers we emit are padded to 32 bytes. Containers
-    /// declaring at least 32 bytes use the full five-parameter header;
-    /// shorter ones use a 12-byte header with `(length - 12) / 4` parameters
+    /// and data-phase containers use a bare 12-byte header. Containers
+    /// declaring at least 32 bytes (as emitted via `new()` with five
+    /// parameter slots) use the full five-parameter header; shorter ones
+    /// use a 12-byte header with `(length - 12) / 4` parameters
     /// (capped at five) and the remainder as data.
     pub fn decode_partial(bytes: &[u8]) -> Result<Option<(Self, usize)>, PtpError> {
         const BASE_HEADER_SIZE: usize = 12;
@@ -262,6 +284,7 @@ impl PtpContainer {
         Ok(Some((
             Self {
                 header,
+                param_count: param_count as u8,
                 data: bytes[data_start..declared].to_vec(),
             },
             declared,
@@ -419,6 +442,9 @@ mod tests {
     fn parameters_preserve_inner_zeros() {
         let container = PtpContainer::command(OP_READ_MEM_BLOCK, 3, &[0x1000, 0, 5]).unwrap();
         assert_eq!(container.header.parameters, [0x1000, 0, 5, 0, 0]);
+        assert_eq!(container.param_count, 3);
+        // Compact encoding: 12-byte base header + 3 parameters, no padding.
+        assert_eq!(container.encode().unwrap().len(), 24);
     }
 
     #[test]

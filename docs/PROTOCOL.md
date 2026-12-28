@@ -26,13 +26,12 @@ A transaction is command → optional data phase → response. Responses are mat
 
 | Opcode | Name | Purpose |
 |---|---|---|
-| `0x0001` | `GetDeviceInfo` | Standard PTP discovery |
-| `0x0002` / `0x0003` | `OpenSession` / `CloseSession` | Session lifecycle |
-| `0x0015` / `0x0016` / `0x0017` | `GetDevicePropDesc` / `GetDevicePropValue` / `SetDevicePropValue` | Standard property access |
-| `0x001D` | `InitiateCapture` | Standard capture trigger |
-| `0x1001` | `GET_DEVICE_INFO` | MTP-form device info used by the reference tools |
-| `0xFC01` | `MTP_NIKON_ENTER_SERVICE` | Unlocks Nikon service operations |
-| `0xFE01` / `0xFE02` | firmware version / model identification | Profile selection |
+| `0x1001` | `GetDeviceInfo` | Device info dataset (also the pre-session handshake) |
+| `0x1002` / `0x1003` | `OpenSession` / `CloseSession` | Session lifecycle; note the `0x1000` numbering series |
+| `0x1014` / `0x1015` / `0x1016` | `GetDevicePropDesc` / `GetDevicePropValue` / `SetDevicePropValue` | Standard property access |
+| `0x1010` | `InitiateCapture` | Standard capture trigger |
+| `0xFC01` / `0xFC02` | `ENTER_SERVICE` / `EXIT_SERVICE` | Parameters `[0, 0, 0]`; `0x201E` also accepted on entry (verified live) |
+| `0xFE01` / `0xFE02` | firmware version / model identification | Parameters `[0, capacity, 0]`, 128-byte data buffer (verified live on D800; unsupported on D90) |
 | `0xFE31` / `0xFD31` | `READ_MEM_BLOCK` / `WRITE_MEM_BLOCK` | Access via base pointer + offset |
 | `0xFE34` / `0xFD34` | `READ_MEM_DIRECT` / `WRITE_MEM_DIRECT` | Access via absolute address |
 
@@ -41,14 +40,14 @@ The authoritative, growing list lives in `tools/opcodes.yaml`; capture decoding 
 ## Session flow
 
 1. Enumerate USB devices with vendor ID `0x04B0`; load matching profile.
-2. Open session (`0x0002`).
-3. Identify with `0xFE01`/`0xFE02`; verify profile/firmware before any write.
-4. `0xFC01` to enter service mode when a protected region is needed.
-5. Read or write memory with `0xFE31`/`0xFD31` or `0xFE34`/`0xFD34`.
-6. Close session.
+2. `GetDeviceInfo` (`0x1001`), then open session (`0x1002`, parameter 1) — order matters on this firmware family.
+3. Enter service mode (`0xFC01`, parameters `[0, 0, 0]`).
+4. Identify with `0xFE01`/`0xFE02` (parameters `[0, capacity, 0]`) where supported; verify profile/firmware before any write. Bodies without these opcodes report identity via the DeviceInfo dataset instead.
+5. Read or write memory with `0xFE31`/`0xFD31` or `0xFE34`/`0xFD34` (parameter layouts to verify at T6).
+6. Exit service mode, close session.
 
 ## Verification status
 
-Verified from public sources: USB descriptors, container layout, opcode numbers, PTP class enumeration. Hypothesis pending capture: exact transport path for vendor opcodes, parameter layouts of the memory operations, per-model base pointers and block layouts.
+Verified live: USB descriptors and runtime endpoint discovery, wire framing, GetDeviceInfo → OpenSession sequencing, `FC01`/`FC02` service entry/exit and `FE01`/`FE02` identification on the D800 (and their absence on the D90). Still hypothetical: parameter layouts of the memory operations, per-model base pointers and block layouts.
 
 Sources and their verification status are recorded in [RESEARCH.md](RESEARCH.md).

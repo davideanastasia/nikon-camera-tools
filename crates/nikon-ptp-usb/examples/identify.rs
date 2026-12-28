@@ -1,10 +1,10 @@
 //! Read-only hardware probe: opens a PTP session on the first connected
-//! body and prints raw responses for device-info / identification opcodes.
-//! Sends no write operations. `ENTER_SERVICE` is attempted because the
-//! identification opcodes may only be available in service mode.
+//! body, enters and exits service mode, and prints raw identification
+//! responses. Sends no memory reads or writes.
 
 use nikon_ptp_core::{
-    OP_ENTER_SERVICE, OP_GET_DEVICE_INFO_MTP, OP_GET_FIRMWARE_VERSION, OP_GET_MODEL, Transport,
+    OP_ENTER_SERVICE, OP_EXIT_SERVICE, OP_GET_DEVICE_INFO_MTP, OP_GET_FIRMWARE_VERSION,
+    OP_GET_MODEL, Transport,
 };
 use nikon_ptp_usb::{PtpSession, list_devices};
 
@@ -21,18 +21,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut session = PtpSession::open(device)?;
-    for (label, opcode) in [
-        ("GET_DEVICE_INFO_MTP", OP_GET_DEVICE_INFO_MTP),
-        ("GET_FIRMWARE_VERSION", OP_GET_FIRMWARE_VERSION),
-        ("GET_MODEL", OP_GET_MODEL),
-        ("ENTER_SERVICE", OP_ENTER_SERVICE),
+    for (label, opcode, params) in [
+        ("GET_DEVICE_INFO_MTP", OP_GET_DEVICE_INFO_MTP, &[][..]),
+        ("ENTER_SERVICE", OP_ENTER_SERVICE, &[0u32, 0, 0][..]),
         (
-            "GET_FIRMWARE_VERSION_AFTER_SERVICE",
+            "GET_FIRMWARE_VERSION",
             OP_GET_FIRMWARE_VERSION,
+            &[0u32, 0x80, 0][..],
         ),
-        ("GET_MODEL_AFTER_SERVICE", OP_GET_MODEL),
+        ("GET_MODEL", OP_GET_MODEL, &[0u32, 0x80, 0][..]),
+        ("EXIT_SERVICE", OP_EXIT_SERVICE, &[0u32, 0, 0][..]),
     ] {
-        match session.send(opcode, &[], &[]) {
+        match session.send(opcode, params, &[]) {
             Ok(response) => {
                 println!(
                     "{label}: response={} data_len={} data_hex={} data_text={:?}",

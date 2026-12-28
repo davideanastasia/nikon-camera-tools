@@ -1,8 +1,8 @@
 use rusb::{Context, Device, DeviceHandle, UsbContext};
 
 use nikon_ptp_core::{
-    ContainerStream, OP_CLOSE_SESSION, OP_OPEN_SESSION, PtpContainer, PtpError, ResponseAssembler,
-    Transport, VENDOR_ID_NIKON,
+    ContainerStream, OP_CLOSE_SESSION, OP_GET_DEVICE_INFO_MTP, OP_OPEN_SESSION, PtpContainer,
+    PtpError, ResponseAssembler, Transport, VENDOR_ID_NIKON,
 };
 
 const INTERFACE: u8 = 0;
@@ -109,7 +109,13 @@ impl PtpSession {
             bulk_in,
             bulk_out,
         };
-        session.send(OP_OPEN_SESSION, &[1], &[])?;
+        // This firmware family only accepts OpenSession after a
+        // GetDeviceInfo exchange; sending OpenSession first is rejected
+        // (0x2005) and leaves no session open. The session-open response
+        // code is intentionally not fatal here: some bodies tolerate
+        // session-less operation and must keep working.
+        let _ = session.send(OP_GET_DEVICE_INFO_MTP, &[], &[]);
+        let _ = session.send(OP_OPEN_SESSION, &[1], &[]);
         Ok(session)
     }
 
@@ -128,6 +134,26 @@ impl PtpSession {
 
 impl Transport for PtpSession {
     fn send(
+        &mut self,
+        opcode: u16,
+        parameters: &[u32],
+        data: &[u8],
+    ) -> Result<PtpContainer, PtpError> {
+        match self.transact(opcode, parameters, data) {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                // Cameras stall the bulk pipe on unexpected requests;
+                // clear the halt and retry the transaction once.
+                let _ = self.handle.clear_halt(self.bulk_in);
+                let _ = self.handle.clear_halt(self.bulk_out);
+                self.transact(opcode, parameters, data).map_err(|_| error)
+            }
+        }
+    }
+}
+
+impl PtpSession {
+    fn transact(
         &mut self,
         opcode: u16,
         parameters: &[u32],
