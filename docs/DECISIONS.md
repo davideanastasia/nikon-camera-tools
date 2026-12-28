@@ -14,3 +14,4 @@
 | ADR-010 | Dual license MIT OR Apache-2.0 | Permissive distribution while keeping the option of patent grant. |
 | ADR-011 | Python capture decoder is the first coding target | Unlocks protocol discovery without third-party software or a capture VM; pure software with synthetic tests. |
 | ADR-012 | Firmware binaries and service manuals stay outside git | Size and licensing; only hashes, paths and citations are recorded in docs. |
+| ADR-013 | Minimum supported generation: D90-class (Expeed 2 generation) and newer | The D80 was investigated extensively and dropped: its lifetime shutter total is not plainly stored in B-firmware SDRAM (sub-controller EEPROM behind an unidentified packet dialect), and it lacks the FEB1/FE34 paths supported families use. No D80 profile ships; connecting one reports "no matching profile" instead of guessing. |

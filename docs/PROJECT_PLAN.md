@@ -14,6 +14,8 @@ Build a cross-platform (macOS/Linux/Windows), **model-generic** open implementat
 
 **Available test bodies:** D800 and D90. The D800 firmware is the first reverse-engineered profile; the D90 is the second profile and the cross-model validation target. Adding any other Nikon body should require only a new profile file (plus model-specific research where needed), not code changes.
 
+**Minimum supported generation: D90-class (Expeed 2 generation) and newer.** Earlier bodies are out of scope and unsupported — including the D80 (investigated 2026-12-28, then dropped: its lifetime shutter total lives behind a different sub-controller packet dialect with no plain storage in B-firmware SDRAM, and it lacks the `FEB1`/`FE34` paths the supported families use). Research notes are retained in `docs/models/d80_1.11.md` for history; there is deliberately no `profiles/d80.toml`, so connecting a D80 reports "no matching profile" rather than guessing.
+
 ---
 
 ## 2. Known Technical Facts (verified, not guessed)
