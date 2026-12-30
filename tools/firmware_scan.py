@@ -25,10 +25,7 @@ def load_opcodes(path: Path) -> dict[str, int]:
 def find_all(haystack: bytes, needle: bytes, limit: int) -> list[int]:
     offsets = []
     start = 0
-    while len(offsets) < limit:
-        index = haystack.find(needle, start)
-        if index < 0:
-            break
+    while len(offsets) < limit and (index := haystack.find(needle, start)) >= 0:
         offsets.append(index)
         start = index + 1
     return offsets
@@ -57,10 +54,7 @@ def find_ptp_tables(data: bytes, min_entries: int = 8) -> list[dict[str, Any]]:
     seen_starts = set()
     anchor = struct.pack(">H", 0xFC01)
     start = 0
-    while True:
-        index = data.find(anchor, start)
-        if index < 0:
-            break
+    while (index := data.find(anchor, start)) >= 0:
         start = index + 1
         if not _plausible_entry(data, index):
             continue
@@ -89,18 +83,21 @@ def find_ptp_tables(data: bytes, min_entries: int = 8) -> list[dict[str, Any]]:
 
 def scan(path: Path, opcodes: dict[str, int], limit: int = 5) -> dict[str, Any]:
     data = path.read_bytes()
-    header = data[:256].decode("ascii", errors="ignore")
+    text = data.decode("ascii", errors="ignore")
+    header = text[:256]
     versions = [
         match.group(0).strip()
-        for match in re.finditer(r"PVer\.[0-9][^\x00]{0,80}", data.decode("ascii", errors="ignore"))
+        for match in re.finditer(r"PVer\.[0-9][^\x00]{0,80}", text)
     ][:8]
     opcode_offsets = {}
     for name, opcode in sorted(opcodes.items(), key=lambda item: item[1]):
-        candidates = set()
-        candidates.update(find_all(data, struct.pack("<I", opcode), limit))
-        candidates.update(find_all(data, struct.pack("<I", opcode)[::-1], limit))
-        candidates.update(find_all(data, struct.pack("<H", opcode), limit))
-        candidates.update(find_all(data, struct.pack(">H", opcode), limit))
+        needles = (
+            struct.pack("<I", opcode),
+            struct.pack(">I", opcode),
+            struct.pack("<H", opcode),
+            struct.pack(">H", opcode),
+        )
+        candidates = {offset for needle in needles for offset in find_all(data, needle, limit)}
         opcode_offsets[name] = [f"0x{offset:x}" for offset in sorted(candidates)[:limit]]
     return {
         "file": str(path),

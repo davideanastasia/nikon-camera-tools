@@ -23,11 +23,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let registry = ProfileRegistry::load_dir(&cli.profiles)?;
     let app = App::new(registry);
 
+    let lines = app.execute(cli.command)?;
     if cli.json {
-        let output = serde_json::to_string_pretty(&app.execute(cli.command)?)?;
-        println!("{output}");
+        println!("{}", serde_json::to_string_pretty(&lines)?);
     } else {
-        for line in app.execute(cli.command)? {
+        for line in lines {
             println!("{line}");
         }
     }

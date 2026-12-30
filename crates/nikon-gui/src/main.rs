@@ -126,6 +126,13 @@ impl DeviceView {
     fn key(&self) -> (u8, u8) {
         (self.bus, self.address)
     }
+
+    /// Reported model, or a placeholder when the probe found nothing.
+    fn name(&self) -> String {
+        self.model
+            .clone()
+            .unwrap_or_else(|| "Unknown body".to_owned())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -145,69 +152,54 @@ struct State {
 fn load_app() -> Result<App, String> {
     ProfileRegistry::load_dir(Path::new("profiles"))
         .map(App::new)
-        .map_err(|error| error.to_string())
+        .map_err(|error| format!("failed to load profiles: {error}"))
 }
 
-/// Blocking work runs inside `Task::perform` (worker thread), never on the
-/// UI thread: USB sessions can stall for seconds and the UI must stay alive.
-fn run_info() -> Task<Message> {
+/// Runs `command` on a worker thread against a freshly loaded registry and
+/// wraps the outcome with `wrap`. Blocking work runs inside `Task::perform`
+/// (worker thread), never on the UI thread: USB sessions can stall for
+/// seconds and the UI must stay alive.
+fn run_task(
+    command: Command,
+    wrap: impl FnOnce(Result<Vec<String>, String>) -> Message + Send + 'static,
+) -> Task<Message> {
     Task::perform(
         async move {
-            match load_app() {
-                Ok(app) => Message::Loaded(app.execute(Command::Info).map_err(|e| e.to_string())),
-                Err(error) => Message::Loaded(Err(format!("failed to load profiles: {error}"))),
-            }
+            wrap(load_app().and_then(|app| app.execute(command).map_err(|error| error.to_string())))
         },
         |message| message,
     )
 }
 
+fn run_info() -> Task<Message> {
+    run_task(Command::Info, Message::Loaded)
+}
+
 fn run_status(bus: u8, address: u8) -> Task<Message> {
-    Task::perform(
-        async move {
-            match load_app() {
-                Ok(app) => Message::StatusLoaded {
-                    bus,
-                    address,
-                    result: app
-                        .execute(Command::Status {
-                            bus: Some(bus),
-                            device: Some(address),
-                        })
-                        .map_err(|e| e.to_string()),
-                },
-                Err(error) => Message::StatusLoaded {
-                    bus,
-                    address,
-                    result: Err(format!("failed to load profiles: {error}")),
-                },
-            }
+    run_task(
+        Command::Status {
+            bus: Some(bus),
+            device: Some(address),
         },
-        |message| message,
+        move |result| Message::StatusLoaded {
+            bus,
+            address,
+            result,
+        },
     )
 }
 
 fn run_dump() -> Task<Message> {
-    Task::perform(
-        async move {
-            match load_app() {
-                Ok(app) => Message::DumpLoaded(
-                    app.execute(Command::DumpAll { out: None })
-                        .map_err(|e| e.to_string()),
-                ),
-                Err(error) => Message::DumpLoaded(Err(format!("failed to load profiles: {error}"))),
-            }
-        },
-        |message| message,
-    )
+    run_task(Command::DumpAll { out: None }, Message::DumpLoaded)
 }
 
 fn update(state: &mut State, message: Message) -> Task<Message> {
     match message {
+        // Actions are ignored while a worker task is already running.
+        Message::Refresh | Message::ReadCounters | Message::DumpAll if state.busy.is_some() => {
+            Task::none()
+        }
         Message::Refresh => {
-            if state.busy.is_some() {
-                return Task::none();
-            }
             state.busy = Some(BusyKind::Refresh);
             state.errors.clear();
             run_info()
@@ -245,9 +237,6 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::ReadCounters => {
-            if state.busy.is_some() {
-                return Task::none();
-            }
             let Some((bus, address)) = state.selected else {
                 return Task::none();
             };
@@ -280,9 +269,6 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::DumpAll => {
-            if state.busy.is_some() {
-                return Task::none();
-            }
             state.busy = Some(BusyKind::Dump);
             run_dump()
         }
@@ -306,6 +292,11 @@ fn parse_pair(content: &str) -> Option<(String, String)> {
     Some((key.trim().to_owned(), value.trim().to_owned()))
 }
 
+/// Strips quotes and surrounding whitespace from a reported field value.
+fn unquote(value: &str) -> String {
+    value.trim().trim_matches('"').to_owned()
+}
+
 fn parse_devices(lines: &[String]) -> (Vec<DeviceView>, Vec<String>) {
     let mut devices = Vec::new();
     let mut errors = Vec::new();
@@ -314,92 +305,66 @@ fn parse_devices(lines: &[String]) -> (Vec<DeviceView>, Vec<String>) {
     for line in lines {
         let body = line.trim_start();
         let indented = line.starts_with(' ') || line.starts_with('\t');
-        match () {
-            _ if body.starts_with("failed to load profiles") || body.starts_with("io error") => {
+        if body.starts_with("failed to load profiles") || body.starts_with("io error") {
+            errors.push(body.to_owned());
+        } else if body.starts_with("bus ") {
+            // Close the previous device block before starting a new one.
+            devices.extend(current.take());
+            let tokens: Vec<&str> = body.split_whitespace().collect();
+            current = Some(DeviceView {
+                bus: tokens
+                    .get(1)
+                    .and_then(|token| token.parse().ok())
+                    .unwrap_or(0),
+                address: tokens
+                    .get(3)
+                    .and_then(|token| token.parse().ok())
+                    .unwrap_or(0),
+                pid: tokens
+                    .windows(2)
+                    .find(|pair| pair[0] == "pid")
+                    .map(|pair| pair[1].to_owned()),
+                ..Default::default()
+            });
+        } else if !indented {
+            // Any top-level line ends the device block; only the trailing
+            // `profile <model> ... pids [...]` summary lines are not errors.
+            devices.extend(current.take());
+            if !(body.starts_with("profile ") && body.contains(" pids ")) {
                 errors.push(body.to_owned());
             }
-            _ if body.starts_with("bus ") => {
-                if let Some(device) = current.take() {
-                    devices.push(device);
-                }
-                let tokens: Vec<&str> = body.split_whitespace().collect();
-                let device = DeviceView {
-                    bus: tokens.get(1).and_then(|v| v.parse().ok()).unwrap_or(0),
-                    address: tokens.get(3).and_then(|v| v.parse().ok()).unwrap_or(0),
-                    pid: tokens
-                        .iter()
-                        .position(|token| *token == "pid")
-                        .and_then(|index| tokens.get(index + 1))
-                        .map(|pid| (*pid).to_owned()),
-                    model: None,
-                    version: None,
-                    serial: None,
-                    profile_model: None,
-                    profile_firmware: None,
-                    match_exact: false,
-                    match_seen: false,
-                    warnings: Vec::new(),
-                    counters: Vec::new(),
-                    stamps: Vec::new(),
-                };
-                current = Some(device);
-            }
-            // Top-level `profile <model> ... pids [...]` lines end a device block.
-            _ if !indented && body.starts_with("profile ") && body.contains(" pids ") => {
-                if let Some(device) = current.take() {
-                    devices.push(device);
-                }
-            }
-            _ if !indented => {
-                if let Some(device) = current.take() {
-                    devices.push(device);
-                }
-                errors.push(body.to_owned());
-            }
-            _ => {
-                let Some(device) = current.as_mut() else {
-                    errors.push(body.to_owned());
-                    continue;
-                };
-                if let Some(rest) = body.strip_prefix("device model=") {
-                    let mut parts = rest.split(" version=");
-                    device.model = parts
-                        .next()
-                        .map(|value| value.trim().trim_matches('"').to_owned());
-                    let tail = parts.next().unwrap_or_default();
-                    let mut fields = tail.split(" serial=");
-                    device.version = fields
-                        .next()
-                        .map(|value| value.trim().trim_matches('"').to_owned());
-                    device.serial = fields
-                        .next()
-                        .map(|value| value.trim().trim_matches('"').to_owned());
-                } else if body.starts_with("profile ") {
-                    // `profile <model> firmware <fw> match <kind> writes_allowed=…`
-                    let mut tokens = body.split_whitespace();
-                    device.profile_model = tokens.nth(1).map(str::to_owned);
-                    device.profile_firmware = tokens
+        } else if let Some(device) = current.as_mut() {
+            if let Some(rest) = body.strip_prefix("device model=") {
+                // `device model="M" version="V" serial="S"`
+                let mut fields = rest.split(" version=");
+                device.model = fields.next().map(unquote);
+                let mut fields = fields.next().unwrap_or_default().split(" serial=");
+                device.version = fields.next().map(unquote);
+                device.serial = fields.next().map(unquote);
+            } else if body.starts_with("profile ") {
+                // `profile <model> firmware <fw> match <kind> writes_allowed=…`
+                let mut tokens = body.split_whitespace();
+                device.profile_model = tokens.nth(1).map(str::to_owned);
+                device.profile_firmware =
+                    tokens
                         .find_map(|token| token.parse::<f32>().ok())
                         .map(|value| {
                             if value.fract() == 0.0 {
-                                format!("{}", value as u32)
+                                (value as u32).to_string()
                             } else {
-                                format!("{value}")
+                                value.to_string()
                             }
                         });
-                    device.match_seen = true;
-                    device.match_exact = body.contains("match Exact");
-                } else if body.starts_with("warning:") {
-                    device
-                        .warnings
-                        .push(body.trim_start_matches("warning:").trim().to_owned());
-                }
+                device.match_seen = true;
+                device.match_exact = body.contains("match Exact");
+            } else if let Some(warning) = body.strip_prefix("warning:") {
+                device.warnings.push(warning.trim().to_owned());
             }
+        } else {
+            errors.push(body.to_owned());
         }
     }
-    if let Some(device) = current.take() {
-        devices.push(device);
-    }
+    devices.extend(current.take());
     (devices, errors)
 }
 
@@ -407,18 +372,15 @@ fn parse_devices(lines: &[String]) -> (Vec<DeviceView>, Vec<String>) {
 type ParsedStatus = (Vec<(String, String)>, Vec<(String, String)>);
 
 fn parse_status_lines(lines: &[String]) -> ParsedStatus {
-    let mut counters = Vec::new();
-    let mut stamps = Vec::new();
+    let (mut counters, mut stamps) = (Vec::new(), Vec::new());
     for line in lines {
-        let body = line.trim_start();
-        if (body.starts_with("shutter count:") || body.starts_with("error events:"))
-            && let Some(pair) = parse_pair(body)
-        {
-            counters.push(pair);
-        } else if (body.starts_with("event stamp:") || body.starts_with("timestamp:"))
-            && let Some(pair) = parse_pair(body)
-        {
-            stamps.push(pair);
+        let Some(pair) = parse_pair(line.trim_start()) else {
+            continue;
+        };
+        match pair.0.as_str() {
+            "shutter count" | "error events" => counters.push(pair),
+            "event stamp" | "timestamp" => stamps.push(pair),
+            _ => {}
         }
     }
     (counters, stamps)
@@ -455,29 +417,15 @@ fn panel_style(theme: &Theme) -> container::Style {
 fn card_style() -> container::Style {
     container::Style {
         background: Some(palette::PANEL.into()),
-        border: iced::Border {
-            radius: 10.0.into(),
-            width: 1.0,
-            color: palette::BORDER,
-        },
+        border: border(10.0, palette::BORDER),
         ..container::Style::default()
     }
 }
 
 fn badge_style(background: Color, foreground: Color) -> container::Style {
     container::Style {
-        background: Some(iced::Background::Color(Color {
-            a: 0.18,
-            ..background
-        })),
-        border: iced::Border {
-            radius: 4.0.into(),
-            width: 1.0,
-            color: Color {
-                a: 0.4,
-                ..background
-            },
-        },
+        background: Some(background.scale_alpha(0.18).into()),
+        border: border(4.0, background.scale_alpha(0.4)),
         text_color: Some(foreground),
         ..container::Style::default()
     }
@@ -485,121 +433,98 @@ fn badge_style(background: Color, foreground: Color) -> container::Style {
 
 fn callout_style(color: Color) -> container::Style {
     container::Style {
-        background: Some(Color { a: 0.10, ..color }.into()),
-        border: iced::Border {
-            radius: 6.0.into(),
-            width: 1.0,
-            color: Color { a: 0.45, ..color },
-        },
+        background: Some(color.scale_alpha(0.10).into()),
+        border: border(6.0, color.scale_alpha(0.45)),
         ..container::Style::default()
+    }
+}
+
+/// A hairline (1px) rounded border in `color`.
+fn border(radius: f32, color: Color) -> iced::Border {
+    iced::Border {
+        radius: radius.into(),
+        width: 1.0,
+        color,
+    }
+}
+
+/// The shared pill shape of every button: 8px radius, hairline border.
+fn button_style(
+    background: Option<Color>,
+    text_color: Color,
+    border_color: Color,
+) -> button::Style {
+    button::Style {
+        background: background.map(iced::Background::Color),
+        text_color,
+        border: border(8.0, border_color),
+        ..button::Style::default()
     }
 }
 
 fn sidebar_item_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        let background = if selected {
-            Some(palette::SURFACE)
+        let (background, text_color, border_color) = if selected {
+            (
+                Some(palette::SURFACE),
+                palette::TEXT,
+                palette::ACCENT.scale_alpha(0.55),
+            )
         } else if hovered {
-            Some(Color {
-                a: 0.5,
-                ..palette::SURFACE
-            })
+            (
+                Some(palette::SURFACE.scale_alpha(0.5)),
+                palette::MUTED,
+                Color::TRANSPARENT,
+            )
         } else {
-            None
+            (None, palette::MUTED, Color::TRANSPARENT)
         };
-        button::Style {
-            background: background.map(iced::Background::Color),
-            text_color: if selected {
-                palette::TEXT
-            } else {
-                palette::MUTED
-            },
-            border: iced::Border {
-                radius: 8.0.into(),
-                width: 1.0,
-                color: if selected {
-                    palette::ACCENT.scale_alpha(0.55)
-                } else {
-                    Color::TRANSPARENT
-                },
-            },
-            ..button::Style::default()
-        }
+        button_style(background, text_color, border_color)
     }
 }
 
 fn primary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let accent = palette::ACCENT;
     let (background, text_color) = match status {
-        button::Status::Hovered => (
-            Color {
-                a: 0.85,
-                ..palette::ACCENT
-            },
-            palette::ON_ACCENT,
-        ),
-        button::Status::Pressed => (
-            Color {
-                a: 0.7,
-                ..palette::ACCENT
-            },
-            palette::ON_ACCENT,
-        ),
-        button::Status::Disabled => (
-            Color {
-                a: 0.25,
-                ..palette::ACCENT
-            },
-            palette::MUTED,
-        ),
-        button::Status::Active => (palette::ACCENT, palette::ON_ACCENT),
+        button::Status::Hovered => (accent.scale_alpha(0.85), palette::ON_ACCENT),
+        button::Status::Pressed => (accent.scale_alpha(0.7), palette::ON_ACCENT),
+        button::Status::Disabled => (accent.scale_alpha(0.25), palette::MUTED),
+        button::Status::Active => (accent, palette::ON_ACCENT),
     };
-    button::Style {
-        background: Some(iced::Background::Color(background)),
-        text_color,
-        border: iced::Border {
-            radius: 8.0.into(),
-            width: 1.0,
-            color: Color::TRANSPARENT,
-        },
-        ..button::Style::default()
-    }
+    button_style(Some(background), text_color, Color::TRANSPARENT)
 }
 
 fn tab_button_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
-        if selected {
-            button::Style {
-                background: Some(iced::Background::Color(palette::SURFACE)),
-                text_color: palette::ACCENT,
-                border: iced::Border {
-                    radius: 8.0.into(),
-                    width: 1.0,
-                    color: palette::ACCENT.scale_alpha(0.55),
-                },
-                ..button::Style::default()
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        match (selected, hovered) {
+            (true, _) => button_style(
+                Some(palette::SURFACE),
+                palette::ACCENT,
+                palette::ACCENT.scale_alpha(0.55),
+            ),
+            (false, true) => {
+                button_style(Some(palette::SURFACE), palette::TEXT, Color::TRANSPARENT)
             }
-        } else {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: hovered.then_some(iced::Background::Color(palette::SURFACE)),
-                text_color: if hovered {
-                    palette::TEXT
-                } else {
-                    palette::MUTED
-                },
-                border: iced::Border {
-                    radius: 8.0.into(),
-                    width: 1.0,
-                    color: Color::TRANSPARENT,
-                },
-                ..button::Style::default()
-            }
+            (false, false) => button_style(None, palette::MUTED, Color::TRANSPARENT),
         }
     }
 }
 
 // --- Widgets ----------------------------------------------------------------
+
+/// Accent-filled action button; it ignores presses while `enabled` is false.
+fn primary_button(
+    label: &'static str,
+    enabled: bool,
+    message: Message,
+) -> button::Button<'static, Message> {
+    button(text(label).color(palette::ON_ACCENT))
+        .padding([8, 16])
+        .style(primary_button_style)
+        .on_press_maybe(enabled.then_some(message))
+}
 
 fn badge(label: &str, background: Color, foreground: Color) -> Element<'static, Message> {
     container(
@@ -637,14 +562,14 @@ fn card(
     title: &'static str,
     children: Vec<Element<'static, Message>>,
 ) -> Element<'static, Message> {
-    let mut content = column![text(title).size(13).color(palette::MUTED)].spacing(8);
-    for child in children {
-        content = content.push(child);
-    }
-    container(content)
-        .padding(16)
-        .style(|_| card_style())
-        .into()
+    container(
+        column![text(title).size(13).color(palette::MUTED)]
+            .spacing(8)
+            .extend(children),
+    )
+    .padding(16)
+    .style(|_| card_style())
+    .into()
 }
 
 fn stat_tile(label: &str, value: &str) -> Element<'static, Message> {
@@ -686,10 +611,7 @@ fn sidebar(state: &State) -> Element<'_, Message> {
             .padding([4, 9])
             .style(|_| container::Style {
                 background: Some(palette::ACCENT.into()),
-                border: iced::Border {
-                    radius: 6.0.into(),
-                    ..iced::Border::default()
-                },
+                border: border(6.0, Color::TRANSPARENT),
                 ..container::Style::default()
             }),
         column![
@@ -701,23 +623,22 @@ fn sidebar(state: &State) -> Element<'_, Message> {
     .spacing(10)
     .align_y(iced::Alignment::Center);
 
-    let refresh = button(
-        text(if state.busy == Some(BusyKind::Refresh) {
+    let refreshing = state.busy == Some(BusyKind::Refresh);
+    let refresh = primary_button(
+        if refreshing {
             "Refreshing…"
         } else {
             "Refresh"
-        })
-        .color(palette::ON_ACCENT),
+        },
+        state.busy.is_none(),
+        Message::Refresh,
     )
-    .padding([8, 16])
-    .width(Length::Fill)
-    .style(primary_button_style)
-    .on_press_maybe((state.busy.is_none()).then_some(Message::Refresh));
+    .width(Length::Fill);
 
     let mut bodies = column![text("CONNECTED BODIES").size(10).color(palette::MUTED)].spacing(4);
     if state.devices.is_empty() {
         bodies = bodies.push(
-            text(if state.busy == Some(BusyKind::Refresh) {
+            text(if refreshing {
                 "scanning…"
             } else {
                 "none found"
@@ -728,15 +649,11 @@ fn sidebar(state: &State) -> Element<'_, Message> {
     }
     for device in &state.devices {
         let selected = state.selected == Some(device.key());
-        let label = device
-            .model
-            .clone()
-            .unwrap_or_else(|| "Unknown body".to_owned());
         let subtitle = format!("bus {} · device {}", device.bus, device.address);
         bodies = bodies.push(
             button(
                 column![
-                    text(label.clone()).size(13).color(if selected {
+                    text(device.name()).size(13).color(if selected {
                         palette::TEXT
                     } else {
                         palette::MUTED
@@ -776,19 +693,16 @@ fn sidebar(state: &State) -> Element<'_, Message> {
 }
 
 fn header(device: &DeviceView) -> Element<'static, Message> {
-    let title = device
-        .model
-        .clone()
-        .unwrap_or_else(|| "Unknown body".to_owned());
+    // `bus 1 · device 2   ·   pid 0x1234   ·   firmware …   ·   serial …`
     let mut meta = vec![format!("bus {} · device {}", device.bus, device.address)];
-    if let Some(pid) = &device.pid {
-        meta.push(format!("pid {pid}"));
-    }
-    if let Some(firmware) = &device.version {
-        meta.push(format!("firmware {firmware}"));
-    }
-    if let Some(serial) = &device.serial {
-        meta.push(format!("serial {serial}"));
+    for (label, value) in [
+        ("pid", &device.pid),
+        ("firmware", &device.version),
+        ("serial", &device.serial),
+    ] {
+        if let Some(value) = value {
+            meta.push(format!("{label} {value}"));
+        }
     }
 
     let badges = match &device.version {
@@ -803,7 +717,7 @@ fn header(device: &DeviceView) -> Element<'static, Message> {
     container(
         column![
             row![
-                text(title).size(26),
+                text(device.name()).size(26),
                 Space::new().width(Length::Fill),
                 badges
             ]
@@ -835,49 +749,42 @@ fn tab_button(tab: Tab, label: &'static str, selected_tab: Tab) -> Element<'stat
 }
 
 fn identity_tab(device: &DeviceView) -> Element<'static, Message> {
-    let mut fields: Vec<Element<'static, Message>> = Vec::new();
     let mut identity_rows = vec![key_value(
         "Bus / device",
         &format!("{} / {}", device.bus, device.address),
     )];
-    if let Some(model) = &device.model {
-        identity_rows.push(key_value("Model", model));
+    for (label, value) in [
+        ("Model", &device.model),
+        ("Firmware", &device.version),
+        ("Serial", &device.serial),
+        ("USB PID", &device.pid),
+        ("Profile", &device.profile_model),
+        ("Profile firmware", &device.profile_firmware),
+    ] {
+        if let Some(value) = value {
+            identity_rows.push(key_value(label, value));
+        }
     }
-    if let Some(version) = &device.version {
-        identity_rows.push(key_value("Firmware", version));
-    }
-    if let Some(serial) = &device.serial {
-        identity_rows.push(key_value("Serial", serial));
-    }
-    if let Some(pid) = &device.pid {
-        identity_rows.push(key_value("USB PID", pid));
-    }
-    if let Some(model) = &device.profile_model {
-        identity_rows.push(key_value("Profile", model));
-    }
-    if let Some(firmware) = &device.profile_firmware {
-        identity_rows.push(key_value("Profile firmware", firmware));
-    }
-    fields.push(card("IDENTITY", identity_rows));
-    for warning in &device.warnings {
-        fields.push(callout(warning, palette::WARNING));
-    }
-    column(fields)
+    column![card("IDENTITY", identity_rows)]
+        .extend(
+            device
+                .warnings
+                .iter()
+                .map(|warning| callout(warning, palette::WARNING)),
+        )
         .spacing(12)
         .push(Space::new().height(Length::Fill))
         .into()
 }
 
 fn counters_tab(state: &State, device: &DeviceView) -> Element<'static, Message> {
-    let read = button(text("Read counters").color(palette::ON_ACCENT))
-        .padding([8, 16])
-        .style(primary_button_style)
-        .on_press_maybe((state.busy.is_none()).then_some(Message::ReadCounters));
+    let reading = state.busy == Some(BusyKind::Counters);
+    let read = primary_button("Read counters", state.busy.is_none(), Message::ReadCounters);
 
     let mut content = column![
         row![
             read,
-            text(if state.busy == Some(BusyKind::Counters) {
+            text(if reading {
                 "reading — the body enters service mode…"
             } else if device.counters.is_empty() {
                 "not read yet — service-mode EEPROM read"
@@ -903,14 +810,12 @@ fn counters_tab(state: &State, device: &DeviceView) -> Element<'static, Message>
         content = content.push(row(tiles).spacing(10));
     }
     if !device.stamps.is_empty() {
-        content = content.push(card(
-            "STAMPS",
-            device
-                .stamps
-                .iter()
-                .map(|(label, value)| key_value(label, value))
-                .collect(),
-        ));
+        let stamp_rows: Vec<Element<'static, Message>> = device
+            .stamps
+            .iter()
+            .map(|(label, value)| key_value(label, value))
+            .collect();
+        content = content.push(card("STAMPS", stamp_rows));
     }
 
     column![card("DIAGNOSTIC COUNTERS", vec![content.into()])]
@@ -919,14 +824,10 @@ fn counters_tab(state: &State, device: &DeviceView) -> Element<'static, Message>
 }
 
 fn memory_tab(state: &State) -> Element<'static, Message> {
-    let dump = button(text("Dump regions").color(palette::ON_ACCENT))
-        .padding([8, 16])
-        .style(primary_button_style)
-        .on_press_maybe((state.busy.is_none()).then_some(Message::DumpAll));
+    let dump = primary_button("Dump regions", state.busy.is_none(), Message::DumpAll);
 
-    let mut log_lines: Vec<Element<'static, Message>> = Vec::new();
-    if state.dump_output.is_empty() {
-        log_lines.push(
+    let log_lines: Vec<Element<'static, Message>> = if state.dump_output.is_empty() {
+        vec![
             text(if state.busy == Some(BusyKind::Dump) {
                 "dumping…"
             } else {
@@ -935,18 +836,20 @@ fn memory_tab(state: &State) -> Element<'static, Message> {
             .size(12)
             .color(palette::MUTED)
             .into(),
-        );
+        ]
     } else {
-        for line in &state.dump_output {
-            log_lines.push(
+        state
+            .dump_output
+            .iter()
+            .map(|line| {
                 text(line.clone())
                     .size(12)
                     .font(Font::MONOSPACE)
                     .color(palette::TEXT)
-                    .into(),
-            );
-        }
-    }
+                    .into()
+            })
+            .collect()
+    };
 
     column![card(
         "MEMORY DUMPS",
@@ -1048,18 +951,15 @@ mod tests {
 
     #[test]
     fn gui_covers_every_command() {
+        let commands = App::commands();
         let mut registered: Vec<&Command> = GUI_COMMANDS.iter().collect();
-        let mut all = App::commands();
+        let mut all: Vec<&Command> = commands.iter().collect();
         registered.sort_by_key(|command| format!("{command:?}"));
         all.sort_by_key(|command| format!("{command:?}"));
         assert_eq!(
-            registered.len(),
-            all.len(),
+            registered, all,
             "GUI_COMMANDS out of sync with nikon_app::Command"
         );
-        for (left, right) in registered.iter().zip(all.iter()) {
-            assert_eq!(*left, right);
-        }
     }
 
     fn sample_lines() -> Vec<String> {

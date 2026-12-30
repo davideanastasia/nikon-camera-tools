@@ -43,15 +43,16 @@ def probe(block: bytes) -> list[dict[str, object]]:
         if len(block) <= size:
             continue
         body, trailer = block[:-size], block[-size:]
+        value = int(compute(body))
         for endian in ("little", "big"):
-            if int.from_bytes(trailer, endian) == int(compute(body)):
+            if int.from_bytes(trailer, endian) == value:
                 matches.append(
                     {
                         "algorithm": name,
                         "trailer_size": size,
                         "endian": endian,
                         "trailer_offset": len(block) - size,
-                        "value": compute(body).to_bytes(size, endian).hex(),
+                        "value": value.to_bytes(size, endian).hex(),
                     }
                 )
     return matches

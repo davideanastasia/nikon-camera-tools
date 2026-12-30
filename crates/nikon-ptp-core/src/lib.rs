@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use binrw::{BinRead, BinWrite};
-
 pub const VENDOR_ID_NIKON: u16 = 0x04B0;
 pub const CONTAINER_HEADER_SIZE: usize = 32;
 pub const MAX_PARAMETERS: usize = 5;
@@ -70,19 +68,28 @@ impl ResponseCode {
         }
     }
 
-    pub fn to_u16(self) -> u16 {
+    /// The wire code and display name of this response.
+    fn wire(self) -> (u16, &'static str) {
         match self {
-            Self::Ok => RESPONSE_OK,
-            Self::GeneralError => RESPONSE_GENERAL_ERROR,
-            Self::SessionNotOpen => RESPONSE_SESSION_NOT_OPEN,
-            Self::InvalidTransactionId => RESPONSE_INVALID_TRANSACTION_ID,
-            Self::OperationNotSupported => RESPONSE_OPERATION_NOT_SUPPORTED,
-            Self::ParameterNotSupported => RESPONSE_PARAMETER_NOT_SUPPORTED,
-            Self::InvalidParameter => RESPONSE_INVALID_PARAMETER,
-            Self::AccessDenied => RESPONSE_ACCESS_DENIED,
-            Self::ObjectNotSupported => RESPONSE_OBJECT_NOT_SUPPORTED,
-            Self::Vendor(code) => code,
+            Self::Ok => (RESPONSE_OK, "OK"),
+            Self::GeneralError => (RESPONSE_GENERAL_ERROR, "GeneralError"),
+            Self::SessionNotOpen => (RESPONSE_SESSION_NOT_OPEN, "SessionNotOpen"),
+            Self::InvalidTransactionId => (RESPONSE_INVALID_TRANSACTION_ID, "InvalidTransactionID"),
+            Self::OperationNotSupported => {
+                (RESPONSE_OPERATION_NOT_SUPPORTED, "OperationNotSupported")
+            }
+            Self::ParameterNotSupported => {
+                (RESPONSE_PARAMETER_NOT_SUPPORTED, "ParameterNotSupported")
+            }
+            Self::InvalidParameter => (RESPONSE_INVALID_PARAMETER, "InvalidParameter"),
+            Self::AccessDenied => (RESPONSE_ACCESS_DENIED, "AccessDenied"),
+            Self::ObjectNotSupported => (RESPONSE_OBJECT_NOT_SUPPORTED, "ObjectNotSupported"),
+            Self::Vendor(code) => (code, "VendorSpecific"),
         }
+    }
+
+    pub fn to_u16(self) -> u16 {
+        self.wire().0
     }
 
     pub fn is_ok(self) -> bool {
@@ -90,18 +97,7 @@ impl ResponseCode {
     }
 
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Ok => "OK",
-            Self::GeneralError => "GeneralError",
-            Self::SessionNotOpen => "SessionNotOpen",
-            Self::InvalidTransactionId => "InvalidTransactionID",
-            Self::OperationNotSupported => "OperationNotSupported",
-            Self::ParameterNotSupported => "ParameterNotSupported",
-            Self::InvalidParameter => "InvalidParameter",
-            Self::AccessDenied => "AccessDenied",
-            Self::ObjectNotSupported => "ObjectNotSupported",
-            Self::Vendor(_) => "VendorSpecific",
-        }
+        self.wire().1
     }
 }
 
@@ -111,8 +107,7 @@ impl std::fmt::Display for ResponseCode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, BinRead, BinWrite)]
-#[brw(little)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PtpHeader {
     pub length: u32,
     pub kind: u16,
@@ -134,8 +129,6 @@ pub struct PtpContainer {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PtpError {
-    #[error("container shorter than the {CONTAINER_HEADER_SIZE}-byte header")]
-    ShortContainer,
     #[error("invalid container length {0}")]
     InvalidLength(usize),
     #[error("invalid device info dataset: {0}")]
@@ -146,10 +139,77 @@ pub enum PtpError {
     UnexpectedTransaction { expected: u32, got: u32 },
     #[error("stream ended before the transaction completed")]
     UnexpectedEof,
-    #[error(transparent)]
-    Codec(#[from] binrw::Error),
     #[error("transport: {0}")]
     Transport(String),
+}
+
+/// Little-endian reader over a byte slice.
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    fn take(&mut self, count: usize) -> Result<&'a [u8], PtpError> {
+        let end = self
+            .offset
+            .checked_add(count)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or_else(|| PtpError::InvalidDeviceInfo("truncated dataset".to_owned()))?;
+        let slice = &self.bytes[self.offset..end];
+        self.offset = end;
+        Ok(slice)
+    }
+
+    fn u16(&mut self) -> Result<u16, PtpError> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
+    fn u32(&mut self) -> Result<u32, PtpError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn ptp_string(&mut self) -> Result<String, PtpError> {
+        let first = self.take(1)?[0];
+        let char_count = if first == 0xFF {
+            self.u32()? as usize
+        } else {
+            first as usize
+        };
+        if char_count == 0 {
+            return Ok(String::new());
+        }
+        let raw = self.take(char_count * 2)?;
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect();
+        let text = String::from_utf16_lossy(&units);
+        Ok(text.trim_end_matches('\0').to_owned())
+    }
+
+    /// Reads a PTP array: a `u16` count followed by that many `u16` values.
+    /// Nikon datasets prefix each array with an uncounted zero entry;
+    /// standard datasets do not. Accept both: a leading zero is dropped
+    /// and replaced by one further value.
+    fn u16_array(&mut self) -> Result<Vec<u16>, PtpError> {
+        let count = self.u16()? as usize;
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            values.push(self.u16()?);
+        }
+        if values.first() == Some(&0) {
+            values.remove(0);
+            values.push(self.u16()?);
+        }
+        Ok(values)
+    }
 }
 
 impl PtpContainer {
@@ -205,11 +265,17 @@ impl PtpContainer {
     }
 
     fn update_length(&mut self) {
-        self.header.length = (12 + self.param_count as usize * 4 + self.data.len()) as u32;
+        self.header.length = self.wire_len() as u32;
+    }
+
+    /// Bytes on the wire: the 12-byte base header, the declared parameter
+    /// slots, then the payload.
+    fn wire_len(&self) -> usize {
+        12 + self.param_count as usize * 4 + self.data.len()
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, PtpError> {
-        let declared = (12 + self.param_count as usize * 4 + self.data.len()) as u32;
+        let declared = self.wire_len() as u32;
         let mut bytes = Vec::with_capacity(declared as usize);
         bytes.extend_from_slice(&declared.to_le_bytes());
         bytes.extend_from_slice(&self.header.kind.to_le_bytes());
@@ -253,18 +319,17 @@ impl PtpContainer {
         if bytes.len() < BASE_HEADER_SIZE {
             return Ok(None);
         }
-        let read_u32 =
-            |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-        let read_u16 =
-            |offset: usize| u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
-        let declared = read_u32(0) as usize;
+        let mut cursor = Cursor::new(bytes);
+        let declared = cursor.u32()? as usize;
         if declared < BASE_HEADER_SIZE {
             return Err(PtpError::InvalidLength(declared));
         }
         if bytes.len() < declared {
             return Ok(None);
         }
-        let kind = read_u16(4);
+        let kind = cursor.u16()?;
+        let opcode = cursor.u16()?;
+        let transaction_id = cursor.u32()?;
         // Data-phase containers use a bare 12-byte header on the wire;
         // responses carry their parameters inline after the 12-byte header.
         // Padded (>= 32 byte) containers carry five parameter slots.
@@ -276,17 +341,17 @@ impl PtpContainer {
             ((declared - BASE_HEADER_SIZE) / 4).min(MAX_PARAMETERS)
         };
         let mut parameters = [0u32; MAX_PARAMETERS];
-        for (index, slot) in parameters.iter_mut().enumerate().take(param_count) {
-            *slot = read_u32(BASE_HEADER_SIZE + index * 4);
+        for slot in parameters.iter_mut().take(param_count) {
+            *slot = cursor.u32()?;
         }
-        let data_start = BASE_HEADER_SIZE + param_count * 4;
         let header = PtpHeader {
             length: declared as u32,
             kind,
-            opcode: read_u16(6),
-            transaction_id: read_u32(8),
+            opcode,
+            transaction_id,
             parameters,
         };
+        let data_start = cursor.offset;
         Ok(Some((
             Self {
                 header,
@@ -357,21 +422,20 @@ impl ResponseAssembler {
     /// Feed one container. Returns the completed response (with any data-phase
     /// payload prepended to its own data) once the response container arrives.
     pub fn feed(&mut self, container: PtpContainer) -> Result<Option<PtpContainer>, PtpError> {
+        let got = container.header.transaction_id;
+        // Nothing may follow a completed transaction, not even events.
         if self.complete {
-            return Err(PtpError::UnexpectedTransaction {
-                expected: self.transaction_id,
-                got: container.header.transaction_id,
-            });
+            return Err(self.unexpected_transaction(got));
         }
         match container.header.kind {
             KIND_EVENT => Ok(None),
             KIND_DATA => {
-                self.check_transaction(container.header.transaction_id)?;
+                self.check_transaction(got)?;
                 self.data.extend_from_slice(&container.data);
                 Ok(None)
             }
             KIND_RESPONSE => {
-                self.check_transaction(container.header.transaction_id)?;
+                self.check_transaction(got)?;
                 self.complete = true;
                 let mut response = container;
                 let mut merged = std::mem::take(&mut self.data);
@@ -395,10 +459,14 @@ impl ResponseAssembler {
         if got == self.transaction_id {
             Ok(())
         } else {
-            Err(PtpError::UnexpectedTransaction {
-                expected: self.transaction_id,
-                got,
-            })
+            Err(self.unexpected_transaction(got))
+        }
+    }
+
+    fn unexpected_transaction(&self, got: u32) -> PtpError {
+        PtpError::UnexpectedTransaction {
+            expected: self.transaction_id,
+            got,
         }
     }
 }
@@ -422,107 +490,25 @@ pub struct DeviceInfo {
     pub serial_number: String,
 }
 
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn take(&mut self, count: usize) -> Result<&'a [u8], PtpError> {
-        let end = self
-            .offset
-            .checked_add(count)
-            .filter(|end| *end <= self.bytes.len())
-            .ok_or_else(|| PtpError::InvalidDeviceInfo("truncated dataset".to_owned()))?;
-        let slice = &self.bytes[self.offset..end];
-        self.offset = end;
-        Ok(slice)
-    }
-
-    fn u16(&mut self) -> Result<u16, PtpError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
-    }
-
-    fn u32(&mut self) -> Result<u32, PtpError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-
-    fn ptp_string(&mut self) -> Result<String, PtpError> {
-        let first = self.take(1)?[0];
-        let char_count = if first == 0xFF {
-            self.u32()? as usize
-        } else {
-            first as usize
-        };
-        if char_count == 0 {
-            return Ok(String::new());
-        }
-        let raw = self.take(char_count * 2)?;
-        let units: Vec<u16> = raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|chunk| u16::from_le_bytes(*chunk))
-            .collect();
-        let text = String::from_utf16_lossy(&units);
-        Ok(text.trim_end_matches('\0').to_owned())
-    }
-
-    fn u16_array(&mut self) -> Result<Vec<u16>, PtpError> {
-        let count = self.u16()? as usize;
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        // Nikon datasets prefix each array with an uncounted zero entry;
-        // standard datasets do not. Accept both: a leading zero is skipped
-        // and `count` further values are read.
-        let first = self.u16()?;
-        let mut values = Vec::with_capacity(count);
-        if first != 0 {
-            values.push(first);
-        }
-        while values.len() < count {
-            values.push(self.u16()?);
-        }
-        Ok(values)
-    }
-}
-
 impl DeviceInfo {
+    /// Parses the dataset in wire order; any truncation is rejected.
     pub fn parse(data: &[u8]) -> Result<Self, PtpError> {
-        let mut cursor = Cursor {
-            bytes: data,
-            offset: 0,
-        };
-        let standard_version = cursor.u16()?;
-        let extension_id = cursor.u32()?;
-        let vendor_extension_version = cursor.u16()?;
-        let vendor_extension_description = cursor.ptp_string()?;
-        let functional_mode = cursor.u16()?;
-        let operations = cursor.u16_array()?;
-        let events = cursor.u16_array()?;
-        let device_properties = cursor.u16_array()?;
-        let capture_formats = cursor.u16_array()?;
-        let image_formats = cursor.u16_array()?;
-        let manufacturer = cursor.ptp_string()?;
-        let model = cursor.ptp_string()?;
-        let device_version = cursor.ptp_string()?;
-        let serial_number = cursor.ptp_string()?;
+        let mut cursor = Cursor::new(data);
         Ok(Self {
-            standard_version,
-            extension_id,
-            vendor_extension_version,
-            vendor_extension_description,
-            functional_mode,
-            operations,
-            events,
-            device_properties,
-            capture_formats,
-            image_formats,
-            manufacturer,
-            model,
-            device_version,
-            serial_number,
+            standard_version: cursor.u16()?,
+            extension_id: cursor.u32()?,
+            vendor_extension_version: cursor.u16()?,
+            vendor_extension_description: cursor.ptp_string()?,
+            functional_mode: cursor.u16()?,
+            operations: cursor.u16_array()?,
+            events: cursor.u16_array()?,
+            device_properties: cursor.u16_array()?,
+            capture_formats: cursor.u16_array()?,
+            image_formats: cursor.u16_array()?,
+            manufacturer: cursor.ptp_string()?,
+            model: cursor.ptp_string()?,
+            device_version: cursor.ptp_string()?,
+            serial_number: cursor.ptp_string()?,
         })
     }
 }

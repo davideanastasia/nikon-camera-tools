@@ -40,15 +40,17 @@ impl<T: Transport> ServiceSession<T> {
     }
 
     pub fn enter_service(&mut self) -> Result<(), ServiceError> {
-        let response = self.transport.send(OP_ENTER_SERVICE, &[0, 0, 0], &[])?;
-        match response.response_code() {
-            ResponseCode::Ok | ResponseCode::Vendor(0x201E) => Ok(()),
-            code => Err(ServiceError::Rejected(code)),
-        }
+        self.service_op(OP_ENTER_SERVICE)
     }
 
     pub fn exit_service(&mut self) -> Result<(), ServiceError> {
-        let response = self.transport.send(OP_EXIT_SERVICE, &[0, 0, 0], &[])?;
+        self.service_op(OP_EXIT_SERVICE)
+    }
+
+    /// Runs the service-mode entry or exit opcode; both are acknowledged by
+    /// `OK` or the vendor code `0x201E`.
+    fn service_op(&mut self, opcode: u16) -> Result<(), ServiceError> {
+        let response = self.transport.send(opcode, &[0, 0, 0], &[])?;
         match response.response_code() {
             ResponseCode::Ok | ResponseCode::Vendor(0x201E) => Ok(()),
             code => Err(ServiceError::Rejected(code)),
@@ -94,28 +96,6 @@ impl<T: Transport> ServiceSession<T> {
         result
     }
 
-    fn eeprom_command(&self, address: u32, chunk: u32, packet_header: bool) -> Vec<u8> {
-        let command = vec![
-            0x41,
-            0x55,
-            ((address >> 8) & 0xFF) as u8,
-            (address & 0xFF) as u8,
-            chunk as u8,
-        ];
-        if !packet_header {
-            return command;
-        }
-        // 12-byte H8S packet header: total length (command + header) BE u32,
-        // then 0x0200 BE u16, then 6 bytes zeroed.
-        let total = command.len() as u32 + 12;
-        let mut framed = Vec::with_capacity(total as usize);
-        framed.extend_from_slice(&total.to_be_bytes());
-        framed.extend_from_slice(&0x0200u16.to_be_bytes());
-        framed.extend_from_slice(&[0u8; 6]);
-        framed.extend_from_slice(&command);
-        framed
-    }
-
     fn read_eeprom_suspended(
         &mut self,
         address: u32,
@@ -129,7 +109,9 @@ impl<T: Transport> ServiceSession<T> {
         while done < length {
             let chunk = (length - done).min(0xFF);
             let addr = address + done;
-            let packet = self.eeprom_command(addr, chunk, packet_header);
+            // Read command: [0x41, 0x55, addr_hi, addr_lo, len].
+            let command = [0x41, 0x55, (addr >> 8) as u8, addr as u8, chunk as u8];
+            let packet = frame_eeprom(&command, packet_header);
             self.exchange(OP_EEPROM_QUEUE, &[0, packet.len() as u32, 0], &packet)?;
             let response = self.exchange(OP_EEPROM_RESULT, &[0, chunk, 0], &[])?;
             data.extend_from_slice(&response.data);
@@ -142,16 +124,7 @@ impl<T: Transport> ServiceSession<T> {
     /// `0x51 0x51` via `FDB2` (optionally wrapped in the H8S packet header),
     /// then read the 1-byte result via `FEB2`.
     pub fn resume_sub_controller(&mut self, packet_header: bool) -> Result<(), ServiceError> {
-        let mut packet = vec![0x51, 0x51];
-        if packet_header {
-            let total = packet.len() as u32 + 12;
-            let mut framed = Vec::with_capacity(total as usize);
-            framed.extend_from_slice(&total.to_be_bytes());
-            framed.extend_from_slice(&0x0200u16.to_be_bytes());
-            framed.extend_from_slice(&[0u8; 6]);
-            framed.append(&mut packet);
-            packet = framed;
-        }
+        let packet = frame_eeprom(&[0x51, 0x51], packet_header);
         self.exchange(OP_EEPROM_QUEUE, &[0, packet.len() as u32, 0], &packet)?;
         self.exchange(OP_EEPROM_RESULT, &[0, 1, 0], &[])?;
         Ok(())
@@ -254,11 +227,24 @@ fn decode_text(bytes: &[u8]) -> String {
         .to_owned()
 }
 
+/// Wraps `bytes` in the 12-byte H8S packet header when `packet_header` is
+/// set: total length (header + payload, BE u32), `0x0200` (BE u16), then
+/// 6 zero bytes. Required by the older (pre-Expeed-2) generation.
+fn frame_eeprom(bytes: &[u8], packet_header: bool) -> Vec<u8> {
+    if !packet_header {
+        return bytes.to_vec();
+    }
+    let mut framed = (bytes.len() as u32 + 12).to_be_bytes().to_vec();
+    framed.extend_from_slice(&0x0200u16.to_be_bytes());
+    framed.extend_from_slice(&[0u8; 6]);
+    framed.extend_from_slice(bytes);
+    framed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nikon_ptp_core::{KIND_RESPONSE, RESPONSE_OK, RESPONSE_OPERATION_NOT_SUPPORTED};
-    use std::cell::RefCell;
 
     #[derive(Debug, PartialEq)]
     struct Request {
@@ -267,18 +253,10 @@ mod tests {
         data: Vec<u8>,
     }
 
+    /// Replays `responses` in order and records every request.
     struct FakeTransport {
-        responses: RefCell<Vec<PtpContainer>>,
-        requests: RefCell<Vec<Request>>,
-    }
-
-    impl FakeTransport {
-        fn new(responses: Vec<PtpContainer>) -> Self {
-            Self {
-                responses: RefCell::new(responses),
-                requests: RefCell::new(Vec::new()),
-            }
-        }
+        responses: Vec<PtpContainer>,
+        requests: Vec<Request>,
     }
 
     impl Transport for FakeTransport {
@@ -288,63 +266,82 @@ mod tests {
             parameters: &[u32],
             data: &[u8],
         ) -> Result<PtpContainer, PtpError> {
-            self.requests.borrow_mut().push(Request {
+            self.requests.push(Request {
                 opcode,
                 parameters: parameters.to_vec(),
                 data: data.to_vec(),
             });
-            Ok(self.responses.borrow_mut().remove(0))
+            Ok(self.responses.remove(0))
         }
+    }
+
+    fn session_with(responses: Vec<PtpContainer>) -> ServiceSession<FakeTransport> {
+        ServiceSession::new(FakeTransport {
+            responses,
+            requests: Vec::new(),
+        })
     }
 
     fn ok(data: &[u8]) -> PtpContainer {
         PtpContainer::new(KIND_RESPONSE, RESPONSE_OK, 1, [0; 5]).with_data(data.to_vec())
     }
 
+    /// A request carrying no data phase.
+    fn req(opcode: u16, parameters: &[u32]) -> Request {
+        Request {
+            opcode,
+            parameters: parameters.to_vec(),
+            data: Vec::new(),
+        }
+    }
+
+    /// Responses for one suspended EEPROM read returning `data`, including
+    /// the suspend and resume handshakes (queue ack, then `0x61` result).
+    fn eeprom_responses(data: &[u8]) -> Vec<PtpContainer> {
+        vec![
+            ok(&[]),
+            ok(&[0x61]),
+            ok(&[]),
+            ok(data),
+            ok(&[]),
+            ok(&[0x61]),
+        ]
+    }
+
+    /// Asserts the resume handshake: a `0x51 0x51` queue packet at
+    /// `queue_index` followed by a 1-byte result read at `result_index`.
+    fn assert_resumed(requests: &[Request], queue_index: usize, result_index: usize) {
+        assert_eq!(requests[queue_index].opcode, OP_EEPROM_QUEUE);
+        assert_eq!(requests[queue_index].data, [0x51, 0x51]);
+        assert_eq!(requests[result_index].opcode, OP_EEPROM_RESULT);
+        assert_eq!(requests[result_index].parameters, [0, 1, 0]);
+    }
+
     #[test]
     fn identify_decodes_text_responses_and_records_requests() {
-        let transport = FakeTransport::new(vec![ok(b""), ok(b"1.00\0"), ok(b"BODY\0"), ok(b"")]);
-        let mut session = ServiceSession::new(transport);
+        let mut session = session_with(vec![ok(b""), ok(b"1.00\0"), ok(b"BODY\0"), ok(b"")]);
         let (firmware, model) = session.identify().unwrap();
         assert_eq!(firmware, "1.00");
         assert_eq!(model, "BODY");
-        let requests = session.transport.requests.borrow();
         assert_eq!(
-            *requests,
+            session.transport.requests,
             [
-                Request {
-                    opcode: OP_ENTER_SERVICE,
-                    parameters: vec![0, 0, 0],
-                    data: vec![],
-                },
-                Request {
-                    opcode: OP_GET_FIRMWARE_VERSION,
-                    parameters: vec![0, 0x80, 0],
-                    data: vec![],
-                },
-                Request {
-                    opcode: OP_GET_MODEL,
-                    parameters: vec![0, 0x80, 0],
-                    data: vec![],
-                },
-                Request {
-                    opcode: OP_EXIT_SERVICE,
-                    parameters: vec![0, 0, 0],
-                    data: vec![],
-                },
+                req(OP_ENTER_SERVICE, &[0, 0, 0]),
+                req(OP_GET_FIRMWARE_VERSION, &[0, 0x80, 0]),
+                req(OP_GET_MODEL, &[0, 0x80, 0]),
+                req(OP_EXIT_SERVICE, &[0, 0, 0]),
             ]
         );
     }
 
     #[test]
     fn read_mem_direct_passes_address_and_length() {
-        let transport = FakeTransport::new(vec![ok(&[0xDE, 0xAD])]);
-        let mut session = ServiceSession::new(transport);
+        let mut session = session_with(vec![ok(&[0xDE, 0xAD])]);
         let data = session.read_mem_direct(0x1000, 2).unwrap();
         assert_eq!(data, [0xDE, 0xAD]);
         assert_eq!(
-            session.transport.requests.borrow()[0].parameters,
-            [0x1000, 2, 0]
+            session.transport.requests,
+            [req(OP_READ_MEM_DIRECT, &[0x1000, 2, 0])]
         );
     }
 
@@ -352,31 +349,25 @@ mod tests {
     fn read_mem_block_chunks_at_0x800() {
         let first = vec![0xAAu8; 0x800];
         let second = vec![0xBBu8; 0x100];
-        let transport = FakeTransport::new(vec![ok(&first), ok(&second)]);
-        let mut session = ServiceSession::new(transport);
+        let mut session = session_with(vec![ok(&first), ok(&second)]);
         let data = session.read_mem_block(0x40, 0x900).unwrap();
         assert_eq!(data.len(), 0x900);
         assert_eq!(data[0x800], 0xBB);
-        let requests = session.transport.requests.borrow();
-        assert_eq!(requests[0].opcode, OP_READ_MEM_BLOCK);
-        assert_eq!(requests[0].parameters, [0x40, 0x800, 0]);
-        assert_eq!(requests[1].parameters, [0x840, 0x100, 0]);
+        assert_eq!(
+            session.transport.requests,
+            [
+                req(OP_READ_MEM_BLOCK, &[0x40, 0x800, 0]),
+                req(OP_READ_MEM_BLOCK, &[0x840, 0x100, 0]),
+            ]
+        );
     }
 
     #[test]
     fn shutter_count_reads_eeprom_u32be_after_suspend() {
-        let transport = FakeTransport::new(vec![
-            ok(&[]),
-            ok(&[0x61]),
-            ok(&[]),
-            ok(&[0x00, 0x01, 0x02, 0x03]),
-            ok(&[]),
-            ok(&[0x61]),
-        ]);
-        let mut session = ServiceSession::new(transport);
+        let mut session = session_with(eeprom_responses(&[0x00, 0x01, 0x02, 0x03]));
         let count = session.read_shutter_count(0x48, false).unwrap();
         assert_eq!(count, 0x0001_0203);
-        let requests = session.transport.requests.borrow();
+        let requests = &session.transport.requests;
         assert_eq!(requests[0].opcode, OP_EEPROM_QUEUE);
         assert_eq!(requests[0].parameters, [0, 2, 0]);
         assert_eq!(requests[0].data, [0x53, 0x53]);
@@ -386,27 +377,16 @@ mod tests {
         assert_eq!(requests[2].data, [0x41, 0x55, 0x00, 0x48, 0x04]);
         assert_eq!(requests[3].opcode, OP_EEPROM_RESULT);
         assert_eq!(requests[3].parameters, [0, 4, 0]);
-        assert_eq!(requests[4].opcode, OP_EEPROM_QUEUE);
         assert_eq!(requests[4].parameters, [0, 2, 0]);
-        assert_eq!(requests[4].data, [0x51, 0x51]);
-        assert_eq!(requests[5].opcode, OP_EEPROM_RESULT);
-        assert_eq!(requests[5].parameters, [0, 1, 0]);
+        assert_resumed(requests, 4, 5);
     }
 
     #[test]
-    fn d80_dialect_wraps_command_in_packet_header() {
-        let transport = FakeTransport::new(vec![
-            ok(&[]),
-            ok(&[0x61]),
-            ok(&[]),
-            ok(&[0x00, 0x01, 0x02, 0x03]),
-            ok(&[]),
-            ok(&[0x61]),
-        ]);
-        let mut session = ServiceSession::new(transport);
+    fn packet_header_dialect_wraps_command() {
+        let mut session = session_with(eeprom_responses(&[0x00, 0x01, 0x02, 0x03]));
         let count = session.read_shutter_count(0x48, true).unwrap();
         assert_eq!(count, 0x0001_0203);
-        let requests = session.transport.requests.borrow();
+        let requests = &session.transport.requests;
         assert_eq!(requests[2].parameters, [0, 17, 0]);
         assert_eq!(
             requests[2].data,
@@ -429,30 +409,19 @@ mod tests {
             vec![0x11, 0x22, 0x33, 0x44],
             vec![0xaa, 0xbb, 0xcc],
         ] {
-            responses.extend([
-                ok(&[]),
-                ok(&[0x61]),
-                ok(&[]),
-                ok(&data),
-                ok(&[]),
-                ok(&[0x61]),
-            ]);
+            responses.extend(eeprom_responses(&data));
         }
-        let transport = FakeTransport::new(responses);
-        let mut session = ServiceSession::new(transport);
+        let mut session = session_with(responses);
         let error_count = session.read_eeprom_u8(0x49, false).unwrap();
         let stamp = session.read_eeprom_range(0x55, 0x58, false).unwrap();
         let timestamp = session.read_eeprom_range(0x60, 0x62, false).unwrap();
         assert_eq!(error_count, 5);
         assert_eq!(stamp, [0x11, 0x22, 0x33, 0x44]);
         assert_eq!(timestamp, [0xaa, 0xbb, 0xcc]);
-        let requests = session.transport.requests.borrow();
+        let requests = &session.transport.requests;
         assert_eq!(requests.len(), 18);
         for (queue_index, result_index) in [(4, 5), (10, 11), (16, 17)] {
-            assert_eq!(requests[queue_index].opcode, OP_EEPROM_QUEUE);
-            assert_eq!(requests[queue_index].data, [0x51, 0x51]);
-            assert_eq!(requests[result_index].opcode, OP_EEPROM_RESULT);
-            assert_eq!(requests[result_index].parameters, [0, 1, 0]);
+            assert_resumed(requests, queue_index, result_index);
         }
     }
 
@@ -460,8 +429,7 @@ mod tests {
     fn non_ok_response_maps_to_typed_rejection() {
         let rejected =
             PtpContainer::new(KIND_RESPONSE, RESPONSE_OPERATION_NOT_SUPPORTED, 1, [0; 5]);
-        let transport = FakeTransport::new(vec![rejected]);
-        let mut session = ServiceSession::new(transport);
+        let mut session = session_with(vec![rejected]);
         let error = session.enter_service().unwrap_err();
         assert!(matches!(
             error,
@@ -472,8 +440,7 @@ mod tests {
     #[test]
     fn vendor_response_code_is_preserved() {
         let rejected = PtpContainer::new(KIND_RESPONSE, 0xA201, 1, [0; 5]);
-        let transport = FakeTransport::new(vec![rejected]);
-        let mut session = ServiceSession::new(transport);
+        let mut session = session_with(vec![rejected]);
         let error = session.enter_service().unwrap_err();
         assert!(matches!(
             error,

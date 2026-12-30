@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import binascii
 import struct
-import sys
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import pytest
 
-from checksum_probe import probe  # noqa: E402
-from dump_diff import diff_runs  # noqa: E402
+from checksum_probe import probe
+from dump_diff import diff_runs
 
 
 def test_diff_runs_groups_changes() -> None:
@@ -25,11 +23,8 @@ def test_diff_runs_groups_changes() -> None:
 
 
 def test_diff_length_mismatch() -> None:
-    try:
+    with pytest.raises(ValueError):
         diff_runs(b"ab", b"abc")
-    except ValueError:
-        return
-    raise AssertionError("expected ValueError")
 
 
 def test_crc32_trailer_detected() -> None:
@@ -47,4 +42,4 @@ def test_sum8_trailer_detected() -> None:
 
 
 def test_no_match_on_random_block() -> None:
-    assert probe(b"\x01\x02\x03\x04\x05") in ([], probe(b"\x01\x02\x03\x04\x05"))
+    assert probe(b"\x01\x02\x03\x04\x05") == []

@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import json
 import struct
-import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import pytest
 
-from capture_decode import (  # noqa: E402
-    HEADER,
+from capture_decode import (
     HEADER_SIZE,
     OpcodeBook,
     decode_transfers,
@@ -78,12 +76,8 @@ def test_partial_container_reassembly(tmp_path: Path) -> None:
 def test_invalid_length_is_rejected(tmp_path: Path) -> None:
     bad = struct.pack("<IHHI5I", 8, 1, 0xFC01, 1, 0, 0, 0, 0, 0)
     path = fixture(tmp_path, [(0.0, 0x01, bad)])
-    try:
+    with pytest.raises(ValueError, match="invalid PTP container length 8"):
         decode_transfers(transfers_from_fixture(path), OPCODES)
-    except ValueError as error:
-        assert "invalid PTP container length 8" in str(error)
-    else:
-        raise AssertionError("expected ValueError")
 
 
 def test_short_response_container(tmp_path: Path) -> None:

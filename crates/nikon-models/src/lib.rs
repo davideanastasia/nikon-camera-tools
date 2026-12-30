@@ -55,13 +55,10 @@ pub struct ModelProfile {
 
 impl ModelProfile {
     pub fn validate(&self) -> Result<(), ProfileError> {
-        if self.model.trim().is_empty() {
-            return Err(ProfileError::Invalid("model must not be empty".to_owned()));
-        }
-        if self.firmware.trim().is_empty() {
-            return Err(ProfileError::Invalid(
-                "firmware must not be empty".to_owned(),
-            ));
+        for (field, value) in [("model", &self.model), ("firmware", &self.firmware)] {
+            if value.trim().is_empty() {
+                return Err(ProfileError::Invalid(format!("{field} must not be empty")));
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for pid in &self.usb_pids {
@@ -90,19 +87,17 @@ impl ModelProfile {
                 )));
             }
         }
-        if let Some(address) = self.shutter_count_address
-            && address > 0xFFFF
-        {
-            return Err(ProfileError::Invalid(format!(
-                "shutter_count_address 0x{address:X} exceeds the 16-bit EEPROM address space"
-            )));
-        }
-        if let Some(address) = self.error_event_count_address
-            && address > 0xFFFF
-        {
-            return Err(ProfileError::Invalid(format!(
-                "error_event_count_address 0x{address:X} exceeds the 16-bit EEPROM address space"
-            )));
+        for (field, address) in [
+            ("shutter_count_address", self.shutter_count_address),
+            ("error_event_count_address", self.error_event_count_address),
+        ] {
+            if let Some(address) = address
+                && address > 0xFFFF
+            {
+                return Err(ProfileError::Invalid(format!(
+                    "{field} 0x{address:X} exceeds the 16-bit EEPROM address space"
+                )));
+            }
         }
         for (name, range) in [
             ("event_stamp_range", self.event_stamp_range),
@@ -151,14 +146,15 @@ pub fn normalize_identity(value: &str) -> String {
     if let Some(rest) = text.strip_prefix("nikon ") {
         text = rest.trim().to_owned();
     }
-    for prefix in ["version ", "ver.", "ver "] {
-        if let Some(rest) = text.strip_prefix(prefix) {
-            text = rest.trim().to_owned();
-            break;
-        }
+    // At most one version prefix is stripped.
+    if let Some(rest) = ["version ", "ver.", "ver "]
+        .into_iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+    {
+        text = rest.trim().to_owned();
     }
     if let Some(rest) = text.strip_prefix('v')
-        && rest.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        && rest.starts_with(|ch: char| ch.is_ascii_digit())
     {
         text = rest.to_owned();
     }
@@ -169,10 +165,7 @@ pub fn normalize_identity(value: &str) -> String {
     let digits: String = text.chars().take_while(|ch| ch.is_ascii_digit()).collect();
     let suffix = &text[digits.len()..];
     if digits.len() == 3 && suffix.chars().all(|ch| ch.is_ascii_alphabetic()) {
-        let mut chars = digits.chars();
-        let major = chars.next().unwrap();
-        let minor: String = chars.collect();
-        return format!("{major}.{minor}");
+        return format!("{}.{}", &digits[..1], &digits[1..]);
     }
     text.trim().to_owned()
 }
@@ -215,12 +208,13 @@ impl ProfileRegistry {
                 continue;
             }
             let contents = fs::read_to_string(&path)?;
-            let profile: ModelProfile = toml::from_str(&contents)
-                .map_err(|error| ProfileError::Invalid(format!("{}: {error}", path.display())))?;
+            // Parse and validation failures both name the offending file.
+            let at_path =
+                |message: String| ProfileError::Invalid(format!("{}: {message}", path.display()));
+            let profile: ModelProfile =
+                toml::from_str(&contents).map_err(|error| at_path(error.to_string()))?;
             profile.validate().map_err(|error| match error {
-                ProfileError::Invalid(message) => {
-                    ProfileError::Invalid(format!("{}: {message}", path.display()))
-                }
+                ProfileError::Invalid(message) => at_path(message),
                 other => other,
             })?;
             profiles.push(profile);
@@ -273,41 +267,13 @@ impl ProfileRegistry {
 
         let evaluate = |profile: &'a ModelProfile| -> ProfileMatch<'a> {
             let mut warnings = Vec::new();
-            let mut exact = true;
-            match model {
-                Some(reported)
-                    if normalize_identity(reported) == normalize_identity(&profile.model) => {}
-                Some(reported) => {
-                    exact = false;
-                    warnings.push(format!(
-                        "reported model {reported:?} does not match profile model {:?}",
-                        profile.model
-                    ));
-                }
-                None => {
-                    exact = false;
-                    warnings.push("no model identity reported; matched by USB PID only".to_owned());
-                }
-            }
-            match firmware {
-                Some(reported)
-                    if normalize_identity(reported) == normalize_identity(&profile.firmware) => {}
-                Some(reported) => {
-                    exact = false;
-                    warnings.push(format!(
-                        "reported firmware {reported:?} does not match profile firmware {:?}",
-                        profile.firmware
-                    ));
-                }
-                None => {
-                    exact = false;
-                    warnings
-                        .push("no firmware identity reported; matched by USB PID only".to_owned());
-                }
-            }
+            // Both identity fields are always checked so every warning is reported.
+            let model_ok = check_identity("model", model, &profile.model, &mut warnings);
+            let firmware_ok =
+                check_identity("firmware", firmware, &profile.firmware, &mut warnings);
             ProfileMatch {
                 profile,
-                confidence: if exact {
+                confidence: if model_ok && firmware_ok {
                     MatchConfidence::Exact
                 } else {
                     MatchConfidence::PidOnly
@@ -323,6 +289,31 @@ impl ProfileRegistry {
             }
         }
         Some(evaluate(candidates[0]))
+    }
+}
+
+/// Returns `true` when `reported` matches the profile's `expected` value;
+/// otherwise pushes a warning naming the `field` and returns `false`.
+fn check_identity(
+    field: &str,
+    reported: Option<&str>,
+    expected: &str,
+    warnings: &mut Vec<String>,
+) -> bool {
+    match reported {
+        Some(reported) if normalize_identity(reported) == normalize_identity(expected) => true,
+        Some(reported) => {
+            warnings.push(format!(
+                "reported {field} {reported:?} does not match profile {field} {expected:?}"
+            ));
+            false
+        }
+        None => {
+            warnings.push(format!(
+                "no {field} identity reported; matched by USB PID only"
+            ));
+            false
+        }
     }
 }
 
@@ -346,11 +337,15 @@ mod tests {
         }
     }
 
+    fn registry() -> ProfileRegistry {
+        ProfileRegistry {
+            profiles: vec![test_profile()],
+        }
+    }
+
     #[test]
     fn profile_lookup_is_data_driven() {
-        let registry = ProfileRegistry {
-            profiles: vec![test_profile()],
-        };
+        let registry = registry();
         assert_eq!(registry.find_by_pid(0x1234).unwrap().model, "test");
         assert_eq!(registry.find_by_pid(0x9999), None);
         assert!(registry.find_by_model("TEST").unwrap().features["user_assisted_af"]);
@@ -395,9 +390,7 @@ mod tests {
 
     #[test]
     fn exact_match_allows_writes() {
-        let registry = ProfileRegistry {
-            profiles: vec![test_profile()],
-        };
+        let registry = registry();
         let matched = registry
             .find_by_pid_and_identity(0x1234, Some("NIKON TEST"), Some("Ver.0.00"))
             .unwrap();
@@ -408,9 +401,7 @@ mod tests {
 
     #[test]
     fn pid_only_match_warns_and_blocks_writes() {
-        let registry = ProfileRegistry {
-            profiles: vec![test_profile()],
-        };
+        let registry = registry();
         let mismatched = registry
             .find_by_pid_and_identity(0x1234, Some("test"), Some("9.99"))
             .unwrap();

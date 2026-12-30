@@ -3,8 +3,8 @@
 use rusb::{Context, Device, DeviceHandle, UsbContext};
 
 use nikon_ptp_core::{
-    ContainerStream, OP_CLOSE_SESSION, OP_GET_DEVICE_INFO_MTP, OP_OPEN_SESSION, PtpContainer,
-    PtpError, ResponseAssembler, Transport, VENDOR_ID_NIKON,
+    ContainerStream, KIND_DATA, OP_CLOSE_SESSION, OP_GET_DEVICE_INFO_MTP, OP_OPEN_SESSION,
+    PtpContainer, PtpError, ResponseAssembler, Transport, VENDOR_ID_NIKON,
 };
 
 const INTERFACE: u8 = 0;
@@ -25,9 +25,10 @@ pub fn list_devices() -> Result<Vec<DeviceDescriptor>, PtpError> {
     let mut devices = Vec::new();
     for device in context.devices().map_err(transport_error)?.iter() {
         let descriptor = device.device_descriptor().map_err(transport_error)?;
-        if descriptor.vendor_id() == VENDOR_ID_NIKON {
+        let vendor_id = descriptor.vendor_id();
+        if vendor_id == VENDOR_ID_NIKON {
             devices.push(DeviceDescriptor {
-                vendor_id: descriptor.vendor_id(),
+                vendor_id,
                 product_id: descriptor.product_id(),
                 bus: device.bus_number(),
                 address: device.address(),
@@ -71,12 +72,9 @@ fn find_bulk_endpoints(device: &Device<Context>) -> Result<(u8, u8), PtpError> {
             break;
         }
     }
-    match (bulk_in, bulk_out) {
-        (Some(bulk_in), Some(bulk_out)) => Ok((bulk_in, bulk_out)),
-        _ => Err(PtpError::Transport(
-            "no bulk IN/OUT endpoints found in device descriptors".to_owned(),
-        )),
-    }
+    bulk_in.zip(bulk_out).ok_or_else(|| {
+        PtpError::Transport("no bulk IN/OUT endpoints found in device descriptors".to_owned())
+    })
 }
 
 impl PtpSession {
@@ -132,29 +130,7 @@ impl PtpSession {
         self.transaction_id = self.transaction_id.wrapping_add(1);
         self.transaction_id
     }
-}
 
-impl Transport for PtpSession {
-    fn send(
-        &mut self,
-        opcode: u16,
-        parameters: &[u32],
-        data: &[u8],
-    ) -> Result<PtpContainer, PtpError> {
-        match self.transact(opcode, parameters, data) {
-            Ok(response) => Ok(response),
-            Err(error) => {
-                // Cameras stall the bulk pipe on unexpected requests;
-                // clear the halt and retry the transaction once.
-                let _ = self.handle.clear_halt(self.bulk_in);
-                let _ = self.handle.clear_halt(self.bulk_out);
-                self.transact(opcode, parameters, data).map_err(|_| error)
-            }
-        }
-    }
-}
-
-impl PtpSession {
     fn transact(
         &mut self,
         opcode: u16,
@@ -167,9 +143,8 @@ impl PtpSession {
         if !data.is_empty() {
             // Host-to-camera data phases travel in their own container
             // (kind 2, bare 12-byte header), not appended to the command.
-            let mut data_container =
-                PtpContainer::with_params(nikon_ptp_core::KIND_DATA, 0, transaction_id, &[])?;
-            data_container = data_container.with_data(data);
+            let data_container =
+                PtpContainer::with_params(KIND_DATA, 0, transaction_id, &[])?.with_data(data);
             self.write_all(&data_container.encode()?)?;
         }
 
@@ -199,9 +174,7 @@ impl PtpSession {
             stream.push(&buffer[..read]);
         }
     }
-}
 
-impl PtpSession {
     fn write_all(&self, mut data: &[u8]) -> Result<(), PtpError> {
         while !data.is_empty() {
             let written = self
@@ -214,6 +187,26 @@ impl PtpSession {
             data = &data[written..];
         }
         Ok(())
+    }
+}
+
+impl Transport for PtpSession {
+    fn send(
+        &mut self,
+        opcode: u16,
+        parameters: &[u32],
+        data: &[u8],
+    ) -> Result<PtpContainer, PtpError> {
+        match self.transact(opcode, parameters, data) {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                // Cameras stall the bulk pipe on unexpected requests;
+                // clear the halt and retry the transaction once.
+                let _ = self.handle.clear_halt(self.bulk_in);
+                let _ = self.handle.clear_halt(self.bulk_out);
+                self.transact(opcode, parameters, data).map_err(|_| error)
+            }
+        }
     }
 }
 

@@ -14,7 +14,6 @@ from typing import Any, Iterable
 import yaml
 
 HEADER_SIZE = 32
-HEADER = struct.Struct("<IHHI5I")
 MAX_CONTAINER = 16 * 1024 * 1024
 
 KIND_NAMES = {
@@ -92,6 +91,14 @@ def _find_field(node: Any, candidates: Iterable[str]) -> Any:
     return None
 
 
+def _make_transfer(ts: object, endpoint: object, payload: object) -> Transfer:
+    return Transfer(
+        ts=float(ts),
+        endpoint=int(str(endpoint), 0) & 0xFF,
+        data=bytes.fromhex(clean_hex(payload)),
+    )
+
+
 def transfers_from_capture(path: Path) -> list[Transfer]:
     process = subprocess.run(
         ["tshark", "-r", str(path), "-T", "json"],
@@ -115,10 +122,10 @@ def transfers_from_capture(path: Path) -> list[Transfer]:
         if endpoint is None or payload is None:
             continue
         transfers.append(
-            Transfer(
-                ts=float(source.get("frame", {}).get("frame.time_epoch", 0) or 0),
-                endpoint=int(str(endpoint), 0) & 0xFF,
-                data=bytes.fromhex(clean_hex(payload)),
+            _make_transfer(
+                source.get("frame", {}).get("frame.time_epoch", 0) or 0,
+                endpoint,
+                payload,
             )
         )
     return transfers
@@ -126,17 +133,10 @@ def transfers_from_capture(path: Path) -> list[Transfer]:
 
 def transfers_from_fixture(path: Path) -> list[Transfer]:
     document = json.loads(path.read_text())
-    transfers = []
-    for item in document["transfers"]:
-        endpoint = item["endpoint"]
-        transfers.append(
-            Transfer(
-                ts=float(item.get("ts", 0)),
-                endpoint=int(str(endpoint), 0) & 0xFF,
-                data=bytes.fromhex(clean_hex(item["data"])),
-            )
-        )
-    return transfers
+    return [
+        _make_transfer(item.get("ts", 0), item["endpoint"], item["data"])
+        for item in document["transfers"]
+    ]
 
 
 class EndpointStream:
@@ -205,7 +205,7 @@ def decode_transfers(transfers: Iterable[Transfer], book: OpcodeBook) -> list[De
                 opcode=f"0x{opcode:04x}",
                 opcode_name=book.name(kind, opcode),
                 txid=txid,
-                params=list(params),
+                params=params,
                 data_hex=container[data_start:length].hex(),
                 data_len=length - data_start,
                 request_seq=request_seq,

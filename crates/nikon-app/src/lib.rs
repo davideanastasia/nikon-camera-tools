@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use strum::IntoEnumIterator;
@@ -30,12 +30,6 @@ pub enum Command {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Progress {
-    Message(String),
-    Percent(u8),
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error(transparent)]
@@ -51,17 +45,12 @@ pub enum AppError {
     #[error("the body's profile defines no EEPROM status fields")]
     NoStatusFields,
     #[error("io error: {0}")]
-    Io(String),
+    Io(#[from] std::io::Error),
 }
 
+#[derive(Debug, Default)]
 pub struct App {
     registry: ProfileRegistry,
-}
-
-impl Default for App {
-    fn default() -> Self {
-        Self::new(ProfileRegistry::default())
-    }
 }
 
 impl App {
@@ -96,6 +85,19 @@ impl App {
         Some(info)
     }
 
+    /// Model and firmware reported by `info` (`None` when the probe
+    /// failed), plus the serial number or `"unknown"`.
+    fn identity(info: Option<&DeviceInfo>) -> (Option<&str>, Option<&str>, &str) {
+        match info {
+            Some(info) => (
+                Some(info.model.as_str()),
+                Some(info.device_version.as_str()),
+                info.serial_number.as_str(),
+            ),
+            None => (None, None, "unknown"),
+        }
+    }
+
     pub fn info(&self) -> Result<Vec<String>, AppError> {
         let mut lines = Vec::new();
         for device in nikon_ptp_usb::list_devices()? {
@@ -103,26 +105,16 @@ impl App {
                 "bus {} device {} pid 0x{:04X}",
                 device.bus, device.address, device.product_id
             ));
-            let identity = Self::probe_device_info(device);
-            let probe_failed = identity.is_none();
-            let (model, firmware) = match &identity {
-                Some(info) => {
-                    lines.push(format!(
-                        "  device model={:?} version={:?} serial={:?}",
-                        info.model, info.device_version, info.serial_number
-                    ));
-                    (
-                        Some(info.model.as_str()),
-                        Some(info.device_version.as_str()),
-                    )
-                }
-                None => {
-                    lines.push(
-                        "  warning: device info unavailable; matched by USB PID only".to_owned(),
-                    );
-                    (None, None)
-                }
-            };
+            let info = Self::probe_device_info(device);
+            match &info {
+                Some(info) => lines.push(format!(
+                    "  device model={:?} version={:?} serial={:?}",
+                    info.model, info.device_version, info.serial_number
+                )),
+                None => lines
+                    .push("  warning: device info unavailable; matched by USB PID only".to_owned()),
+            }
+            let (model, firmware, _) = Self::identity(info.as_ref());
             match self.select_profile(device.product_id, model, firmware) {
                 Ok(matched) => {
                     lines.push(format!(
@@ -133,7 +125,8 @@ impl App {
                         matched.allows_writes()
                     ));
                     for warning in &matched.warnings {
-                        if probe_failed
+                        // The probe-failure warning already covers these.
+                        if info.is_none()
                             && (warning.contains("no model identity")
                                 || warning.contains("no firmware identity"))
                         {
@@ -176,14 +169,8 @@ impl App {
                     && address.is_none_or(|address| candidate.address == address)
             })
             .ok_or(AppError::DeviceNotFound)?;
-        let identity = Self::probe_device_info(device);
-        let (model, firmware) = match &identity {
-            Some(info) => (
-                Some(info.model.as_str()),
-                Some(info.device_version.as_str()),
-            ),
-            None => (None, None),
-        };
+        let info = Self::probe_device_info(device);
+        let (model, firmware, _) = Self::identity(info.as_ref());
         let matched = self.select_profile(device.product_id, model, firmware)?;
         let profile = matched.profile;
         let has_fields = profile.shutter_count_address.is_some()
@@ -199,31 +186,28 @@ impl App {
         session.enter_service()?;
         let mut lines = Vec::new();
         if let Some(address) = profile.shutter_count_address {
-            match session.read_shutter_count(address, false) {
-                Ok(count) => lines.push(format!("shutter count: {count}")),
-                Err(_) => lines.push("shutter count: unavailable".to_owned()),
-            }
+            let count = session.read_shutter_count(address, false);
+            push_status(
+                &mut lines,
+                "shutter count",
+                count.map(|value| value.to_string()),
+            );
         }
         if let Some(address) = profile.error_event_count_address {
-            match session.read_eeprom_u8(address, false) {
-                Ok(count) => lines.push(format!("error events: {count}")),
-                Err(_) => lines.push("error events: unavailable".to_owned()),
-            }
+            let count = session.read_eeprom_u8(address, false);
+            push_status(
+                &mut lines,
+                "error events",
+                count.map(|value| value.to_string()),
+            );
         }
         for (label, range) in [
             ("event stamp", profile.event_stamp_range),
             ("timestamp", profile.timestamp_range),
         ] {
             if let Some((start, end)) = range {
-                match session.read_eeprom_range(start, end, false) {
-                    Ok(data) => lines.push(format!(
-                        "{label}: {}",
-                        data.iter()
-                            .map(|byte| format!("{byte:02x}"))
-                            .collect::<String>()
-                    )),
-                    Err(_) => lines.push(format!("{label}: unavailable")),
-                }
+                let data = session.read_eeprom_range(start, end, false);
+                push_status(&mut lines, label, data.map(|data| hex(&data)));
             }
         }
         let _ = session.exit_service();
@@ -235,18 +219,10 @@ impl App {
         let mut lines = Vec::new();
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
+            .map_or(0, |since| since.as_secs());
         for device in nikon_ptp_usb::list_devices()? {
-            let identity = Self::probe_device_info(device);
-            let (model, firmware, serial) = match &identity {
-                Some(info) => (
-                    Some(info.model.as_str()),
-                    Some(info.device_version.as_str()),
-                    info.serial_number.clone(),
-                ),
-                None => (None, None, "unknown".to_owned()),
-            };
+            let info = Self::probe_device_info(device);
+            let (model, firmware, serial) = Self::identity(info.as_ref());
             let matched = match self.select_profile(device.product_id, model, firmware) {
                 Ok(matched) => matched,
                 Err(AppError::NoProfile) => {
@@ -258,49 +234,78 @@ impl App {
                 }
                 Err(error) => return Err(error),
             };
-            if matched.profile.memory_regions.is_empty() {
+            let profile = matched.profile;
+            if profile.memory_regions.is_empty() {
                 lines.push(format!(
                     "{}: profile has no memory regions to dump",
-                    matched.profile.model
+                    profile.model
                 ));
                 continue;
             }
             let dir = out.clone().unwrap_or_else(|| {
                 PathBuf::from("backups")
-                    .join(format!("{}_{}", matched.profile.model, serial))
+                    .join(format!("{}_{}", profile.model, serial))
                     .join(stamp.to_string())
             });
-            std::fs::create_dir_all(&dir).map_err(|error| AppError::Io(error.to_string()))?;
+            std::fs::create_dir_all(&dir)?;
 
             let transport = nikon_ptp_usb::PtpSession::open(device)?;
             let mut session = ServiceSession::new(transport);
             session.enter_service()?;
-            for region in &matched.profile.memory_regions {
-                let data = match region.operation.as_str() {
-                    "fe31" => session.read_mem_block(region.address, region.length)?,
-                    "fe34" => session.read_mem_direct(region.address, region.length)?,
-                    other => {
-                        return Err(AppError::NotImplemented(format!(
-                            "region operation {other}"
-                        )));
-                    }
-                };
-                let path = dir.join(format!("{}.bin", region.name));
-                std::fs::write(&path, &data).map_err(|error| AppError::Io(error.to_string()))?;
-                lines.push(format!(
-                    "{}: {} ({} bytes, fnv1a={:016x}) -> {}",
-                    matched.profile.model,
-                    region.name,
-                    data.len(),
-                    fnv1a(&data),
-                    path.display()
-                ));
-            }
-            session.exit_service()?;
-            lines.push(format!("{}: service mode exited", matched.profile.model));
+            // Always leave service mode, even when a region read or dump
+            // file write fails part-way; the dump error wins if both fail.
+            let dump = dump_regions(&mut session, profile, &dir, &mut lines);
+            let exit = session.exit_service();
+            dump?;
+            exit?;
+            lines.push(format!("{}: service mode exited", profile.model));
         }
         Ok(lines)
     }
+}
+
+/// Appends `label: value`, or `label: unavailable` when the read failed.
+fn push_status(lines: &mut Vec<String>, label: &str, result: Result<String, ServiceError>) {
+    lines.push(match result {
+        Ok(value) => format!("{label}: {value}"),
+        Err(_) => format!("{label}: unavailable"),
+    });
+}
+
+/// Reads every memory region of `profile` through `session`, writes each
+/// to `dir`, and appends one summary line per region to `lines`.
+fn dump_regions(
+    session: &mut ServiceSession<nikon_ptp_usb::PtpSession>,
+    profile: &ModelProfile,
+    dir: &Path,
+    lines: &mut Vec<String>,
+) -> Result<(), AppError> {
+    for region in &profile.memory_regions {
+        let data = match region.operation.as_str() {
+            "fe31" => session.read_mem_block(region.address, region.length)?,
+            "fe34" => session.read_mem_direct(region.address, region.length)?,
+            other => {
+                return Err(AppError::NotImplemented(format!(
+                    "region operation {other}"
+                )));
+            }
+        };
+        let path = dir.join(format!("{}.bin", region.name));
+        std::fs::write(&path, &data)?;
+        lines.push(format!(
+            "{}: {} ({} bytes, fnv1a={:016x}) -> {}",
+            profile.model,
+            region.name,
+            data.len(),
+            fnv1a(&data),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn fnv1a(data: &[u8]) -> u64 {

@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import json
 import struct
-import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from firmware_scan import scan  # noqa: E402
+from firmware_scan import scan
 
 OPCODES = {"ENTER_SERVICE": 0xFC01, "READ_MEM_BLOCK": 0xFE31}
 
